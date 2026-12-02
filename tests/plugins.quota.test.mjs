@@ -15,7 +15,7 @@
  */
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { createTuiControlHandlers, registerTuiControl } from "../plugins/tui-control.js"
+import { availableCredentialLabels, createTuiControlHandlers, registerTuiControl } from "../plugins/tui-control.js"
 
 const KEY = "OPENCODE_API_KEY"
 const KEY_1 = "OPENCODE_API_KEY_1"
@@ -126,6 +126,58 @@ function assertClean(reply, lines, secrets) {
     }
 }
 
+/**
+ * Replace the whole managed-label environment for one test and restore it
+ * afterwards: the pool reads `process.env`, so a host key would otherwise leak
+ * into an exact assertion.
+ */
+function managedEnv(t, values) {
+    const managed = /^OPENCODE_API_(TOKEN|KEY)(_[0-9]+)?$/
+    const previous = {}
+    for (const name of Object.keys(process.env)) {
+        if (!managed.test(name)) continue
+        previous[name] = process.env[name]
+        delete process.env[name]
+    }
+    t.after(() => {
+        for (const name of Object.keys(process.env)) {
+            if (managed.test(name)) delete process.env[name]
+        }
+        Object.assign(process.env, previous)
+    })
+    Object.assign(process.env, values)
+}
+
+test("availableCredentialLabels: base first, then ascending numeric, TOKEN before KEY", (t) => {
+    managedEnv(t, {
+        OPENCODE_API_KEY: "value-key",
+        OPENCODE_API_KEY_1: "value-key-1",
+        OPENCODE_API_KEY_2: "value-key-2",
+        OPENCODE_API_TOKEN: "value-token",
+        OPENCODE_API_TOKEN_1: "value-token-1",
+    })
+
+    assert.deepEqual(availableCredentialLabels(), [
+        "OPENCODE_API_TOKEN",
+        "OPENCODE_API_TOKEN_1",
+        "OPENCODE_API_KEY",
+        "OPENCODE_API_KEY_1",
+        "OPENCODE_API_KEY_2",
+    ])
+})
+
+test("availableCredentialLabels: two labels holding one value are one credential", (t) => {
+    managedEnv(t, { OPENCODE_API_TOKEN: "shared-key", OPENCODE_API_KEY: "shared-key" })
+
+    assert.deepEqual(availableCredentialLabels(), ["OPENCODE_API_TOKEN"], "no rotation between identical keys")
+})
+
+test("availableCredentialLabels: a non-numeric suffix and an empty value are not slots", (t) => {
+    managedEnv(t, { OPENCODE_API_TOKEN_BACKUP: "backup-key", OPENCODE_API_KEY: "" })
+
+    assert.deepEqual(availableCredentialLabels(), [])
+})
+
 test("credential.remove: a lost-reply retry answers no_active with the empty active-id snapshot", async (t) => {
     setEnv(t, KEY, "env-secret-value")
     const { handlers, calls, lines } = build({ entries: [entry({ active: false })] })
@@ -135,7 +187,7 @@ test("credential.remove: a lost-reply retry answers no_active with the empty act
     assert.deepEqual(reply, {
         id: "r1",
         ok: false,
-        payload: { error: { code: "no_active" }, activeOpenCodeIds: [] },
+        payload: { error: { code: "no_active" }, activeOpenCodeIds: [], availableLabels: availableCredentialLabels() },
     })
     assert.deepEqual(names(calls), ["list"], "no mutation may run")
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
@@ -150,7 +202,7 @@ test("credential.remove: one active foreign credential is foreign_integration an
     assert.deepEqual(reply, {
         id: "r2",
         ok: false,
-        payload: { error: { code: "foreign_integration" } },
+        payload: { error: { code: "foreign_integration" }, availableLabels: availableCredentialLabels() },
     })
     assert.deepEqual(names(calls), ["list"], "no mutation may run")
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
@@ -166,7 +218,7 @@ test("credential.remove: two active opencode credentials are ambiguous_active an
     assert.deepEqual(reply, {
         id: "r3",
         ok: false,
-        payload: { error: { code: "ambiguous_active" } },
+        payload: { error: { code: "ambiguous_active" }, availableLabels: availableCredentialLabels() },
     })
     assert.deepEqual(names(calls), ["list"], "no mutation may run")
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
@@ -174,15 +226,35 @@ test("credential.remove: two active opencode credentials are ambiguous_active an
 
 test("credential.remove: the ACTIVE entry's own label outside the managed set is foreign_label", async (t) => {
     setEnv(t, KEY, "env-secret-value")
-    const { handlers, calls, lines } = build({ entries: [entry({ label: "OPENCODE_API_KEY_9" })] })
+    const { handlers, calls, lines } = build({ entries: [entry({ label: "OPENCODE_API_KEY_BACKUP" })] })
 
     const reply = await run(handlers, "credential.remove", { id: "r4" })
     assert.deepEqual(reply, {
         id: "r4",
         ok: false,
-        payload: { error: { code: "foreign_label" } },
+        payload: { error: { code: "foreign_label" }, availableLabels: availableCredentialLabels() },
     })
     assert.deepEqual(names(calls), ["list"], "no mutation may run")
+    assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
+})
+
+test("credential.remove: a managed TOKEN label is removable too", async (t) => {
+    setEnv(t, "OPENCODE_API_TOKEN_1", "env-secret-value")
+    const { handlers, calls, lines } = build({
+        entries: [entry({ id: "cred_t", label: "OPENCODE_API_TOKEN_1" })],
+    })
+
+    const reply = await run(handlers, "credential.remove", { id: "r10" })
+    assert.deepEqual(reply, {
+        id: "r10",
+        ok: true,
+        payload: {
+            credential: { id: "cred_t", label: "OPENCODE_API_TOKEN_1", integrationID: "opencode" },
+            availableLabels: availableCredentialLabels(),
+        },
+    })
+    assert.deepEqual(names(calls), ["list", "remove"])
+    assert.deepEqual(calls[1].input, { credentialID: "cred_t" })
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
 })
 
@@ -195,7 +267,7 @@ test("credential.remove: a managed active label with no environment value is no_
     assert.deepEqual(reply, {
         id: "r5",
         ok: false,
-        payload: { error: { code: "no_env" } },
+        payload: { error: { code: "no_env" }, availableLabels: availableCredentialLabels() },
     })
     assert.deepEqual(names(calls), ["list"], "no mutation may run")
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
@@ -210,7 +282,10 @@ test("credential.remove: one active opencode credential is discovered, removed a
         id: "r6",
         ok: true,
         // The reply is rebuilt from the listed entry, never from the request.
-        payload: { credential: { id: "cred_7", label: KEY_1, integrationID: "opencode" } },
+        payload: {
+            credential: { id: "cred_7", label: KEY_1, integrationID: "opencode" },
+            availableLabels: availableCredentialLabels(),
+        },
     })
     assert.deepEqual(names(calls), ["list", "remove"])
     assert.deepEqual(calls[1].input, { credentialID: "cred_7" })
@@ -228,7 +303,10 @@ test("credential.remove: a body label never names the target — self-discovery 
     assert.deepEqual(reply, {
         id: "r9",
         ok: true,
-        payload: { credential: { id: "cred_1", label: KEY, integrationID: "opencode" } },
+        payload: {
+            credential: { id: "cred_1", label: KEY, integrationID: "opencode" },
+            availableLabels: availableCredentialLabels(),
+        },
     })
     assert.deepEqual(names(calls), ["list", "remove"])
     assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
@@ -243,9 +321,31 @@ test("credential.remove: a rejected list is call_failed and never throws", async
     assert.deepEqual(reply, {
         id: "r7",
         ok: false,
-        payload: { error: { code: "call_failed", message: "bridge down" } },
+        payload: {
+            error: { code: "call_failed", message: "bridge down" },
+            availableLabels: availableCredentialLabels(),
+        },
     })
     assert.deepEqual(names(calls), ["list"], "nothing may be removed")
+    assertClean(reply, lines, ["env-secret-value"])
+})
+
+test("credential.remove: a rejected list scrubs a managed value the adapter echoed", async (t) => {
+    // The listing is what normally supplies the scrub set; it failed, so only
+    // the environment's managed values can scrub this message.
+    setEnv(t, KEY, "env-secret-value")
+    const { handlers, calls, lines } = build({ listError: new Error("list refused key=env-secret-value") })
+
+    const reply = await run(handlers, "credential.remove", { id: "r7b" })
+    assert.deepEqual(reply, {
+        id: "r7b",
+        ok: false,
+        payload: {
+            error: { code: "call_failed", message: "list refused key=[redacted]" },
+            availableLabels: availableCredentialLabels(),
+        },
+    })
+    assert.deepEqual(names(calls), ["list"])
     assertClean(reply, lines, ["env-secret-value"])
 })
 
@@ -260,7 +360,10 @@ test("credential.remove: a rejected remove is call_failed and scrubs the stored 
     assert.deepEqual(reply, {
         id: "r8",
         ok: false,
-        payload: { error: { code: "call_failed", message: "remove refused [redacted]" } },
+        payload: {
+            error: { code: "call_failed", message: "remove refused [redacted]" },
+            availableLabels: availableCredentialLabels(),
+        },
     })
     assert.deepEqual(names(calls), ["list", "remove"])
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
@@ -321,6 +424,20 @@ test("credential.install: a missing environment value is no_env and never touche
     })
     assert.deepEqual(names(calls), [], "no list and no create without a local key")
     assertClean(reply, lines, ["env-secret-value"])
+})
+
+test("credential.install: a label outside the managed set is foreign_label and never touches the client", async (t) => {
+    setEnv(t, "GITHUB_TOKEN", "gh-secret-value")
+    setEnv(t, `${KEY}_BACKUP`, "backup-secret-value")
+    const { handlers, calls, lines } = build()
+
+    let reply
+    for (const label of ["GITHUB_TOKEN", `${KEY}_BACKUP`, ""]) {
+        reply = await run(handlers, "credential.install", { id: "i3b", label, integrationID: "opencode" })
+        assert.deepEqual(reply, { id: "i3b", ok: false, payload: { error: { code: "foreign_label" } } })
+    }
+    assert.deepEqual(names(calls), [], "a foreign label must never reach list, create or activate")
+    assertClean(reply, lines, ["gh-secret-value", "backup-secret-value"])
 })
 
 test("credential.install: a create that succeeds but an activate that rejects is activate_failed", async (t) => {
@@ -421,6 +538,37 @@ test("a throwing reply never escapes a handler", async () => {
     await handlers["session.prompt"]({ id: "p3", sessionID: "ses_1", text: "hi" }, () => {
         throw new Error("dead socket")
     })
+})
+
+test("the generic catch scrubs a managed value the adapter echoed", async (t) => {
+    // `session.fork` has no catch of its own, so this rejection reaches the
+    // handler-wide fallback — the second path that once forwarded raw text.
+    setEnv(t, KEY, "env-secret-value")
+    const { handlers, calls, lines } = build({ forkError: new Error("fork refused for env-secret-value") })
+
+    const reply = await run(handlers, "session.fork", { id: "f4", sessionID: "ses_1" })
+    assert.deepEqual(reply, {
+        id: "f4",
+        ok: false,
+        payload: { error: { code: "call_failed", message: "fork refused for [redacted]" } },
+    })
+    assert.deepEqual(names(calls), ["fork"])
+    assertClean(reply, lines, ["env-secret-value"])
+})
+
+test("an ordinary adapter message is passed through unchanged on both scrub paths", async (t) => {
+    setEnv(t, KEY, "env-secret-value")
+    // An empty managed value must never become a match: `""` would rewrite
+    // every position of the message.
+    setEnv(t, KEY_1, "")
+
+    const removed = build({ listError: new Error("bridge down") })
+    const removeReply = await run(removed.handlers, "credential.remove", { id: "r9" })
+    assert.equal(removeReply.payload.error.message, "bridge down")
+
+    const forked = build({ forkError: new Error("fork unavailable") })
+    const forkReply = await run(forked.handlers, "session.fork", { id: "f5", sessionID: "ses_1" })
+    assert.equal(forkReply.payload.error.message, "fork unavailable")
 })
 
 test("registerTuiControl registers all six channels on the shared onPush registry", () => {

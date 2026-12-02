@@ -3,9 +3,9 @@
  * whole-strip tab forking.
  *
  * These channels run in the TUI plugin process: it is the only context whose
- * `process.env` carries the `OPENCODE_API_KEY*` values, so credential
- * install/remove must be answered here, and the only one that owns a tab
- * strip, so `tabs.fork` and `tabs.close` are answered here too. The server
+ * `process.env` carries the `OPENCODE_API_TOKEN*` / `OPENCODE_API_KEY*` values,
+ * so credential install/remove must be answered here, and the only one that owns
+ * a tab strip, so `tabs.fork` and `tabs.close` are answered here too. The server
  * process never sees those values, which is also why a key never crosses the
  * wire:
  * `credential.install` reads it from the local environment and only ever
@@ -26,18 +26,63 @@
  */
 import { onPush } from "./transport.js"
 
-/** The only labels whose values may be installed from the TUI environment. */
-const KEY_LABELS = new Set([
-    "OPENCODE_API_KEY",
-    "OPENCODE_API_KEY_1",
-    "OPENCODE_API_KEY_2",
-    "OPENCODE_API_KEY_3",
-    "OPENCODE_API_KEY_4",
-    "OPENCODE_API_KEY_5",
-    "OPENCODE_API_KEY_6",
-])
+/** The base names whose values may be installed from the TUI environment. */
+const KEY_BASES = ["OPENCODE_API_TOKEN", "OPENCODE_API_KEY"]
 
 const OPENCODE_INTEGRATION = "opencode"
+
+/**
+ * True for a managed label: a base name, or a base name with a numeric suffix
+ * (`OPENCODE_API_KEY_2`). A non-numeric suffix (`OPENCODE_API_TOKEN_BACKUP`)
+ * is not managed — it is not a rotation slot.
+ * @param {unknown} label
+ */
+function isManagedLabel(label) {
+    if (typeof label !== "string" || !label) return false
+    for (const base of KEY_BASES) {
+        if (label === base) return true
+        if (!label.startsWith(`${base}_`)) continue
+        const suffix = label.slice(base.length + 1)
+        if (suffix.length > 0 && /^[0-9]+$/.test(suffix)) return true
+    }
+    return false
+}
+
+/**
+ * Every managed label this process's environment can install, in the order the
+ * brain rotates through them: each base first, then its numbered variants in
+ * ascending numeric order.
+ *
+ * Deduped by VALUE: two labels holding the same key are one credential, so a
+ * "rotation" between them would reinstall the same token. Values are compared
+ * here and never returned — only names leave this function, and only names are
+ * ever placed in a reply.
+ *
+ * @returns {string[]}
+ */
+export function availableCredentialLabels() {
+    const seen = new Set()
+    const labels = []
+    for (const base of KEY_BASES) {
+        const numbered = []
+        for (const name of Object.keys(process.env)) {
+            if (!name.startsWith(`${base}_`)) continue
+            const suffix = name.slice(base.length + 1)
+            if (!/^[0-9]+$/.test(suffix)) continue
+            numbered.push([Number(suffix), name])
+        }
+        numbered.sort((left, right) => left[0] - right[0])
+        const candidates = [base, ...numbered.map(([, name]) => name)]
+        for (const label of candidates) {
+            const value = process.env[label]
+            if (typeof value !== "string" || value.length === 0) continue
+            if (seen.has(value)) continue
+            seen.add(value)
+            labels.push(label)
+        }
+    }
+    return labels
+}
 
 /** @param {unknown} value */
 const isObject = (value) => typeof value === "object" && value !== null
@@ -109,6 +154,28 @@ function credentialSecrets(entries) {
     return secrets
 }
 
+/**
+ * Every managed credential value this process's environment holds, for message
+ * scrubbing only.
+ *
+ * The set that can scrub a message when the adapter listing is unavailable:
+ * `credentialSecrets` needs the entries, and a failed `credential.list()` has
+ * none. Empty values are dropped — `""` would match every position — and only
+ * `isManagedLabel` names are read, so an unrelated variable is never treated as
+ * a secret (and never leaks by being echoed as one).
+ *
+ * @returns {string[]}
+ */
+function environmentSecrets() {
+    const secrets = []
+    for (const label of Object.keys(process.env)) {
+        if (!isManagedLabel(label)) continue
+        const value = process.env[label]
+        if (typeof value === "string" && value.length > 0) secrets.push(value)
+    }
+    return secrets
+}
+
 /** @param {unknown} created */
 function createdId(created) {
     if (!isObject(created)) return null
@@ -147,15 +214,24 @@ const isActiveOpencode = (entry) =>
  * retried command whose first reply was lost, so the reply carries the (empty)
  * `activeOpenCodeIds` snapshot for the brain to reconcile.
  *
+ * Every reply — success or refusal — also carries `availableLabels`: the
+ * managed labels this TUI process can install, deduped by value. This process
+ * is the only one holding the keys, so it is the only correct source for the
+ * brain's rotation pool; the names are safe to send, the values never are.
+ *
  * @param {object} client
  * @param {(message: string) => void} debug
  */
 async function removeCredential(client, debug) {
+    const availableLabels = availableCredentialLabels()
     let entries
     try {
         entries = listedEntries(await call(() => client.credential.list()))
     } catch (error) {
-        return failure("call_failed", { message: messageOf(error) })
+        // The listing is the only source of stored values, so a failed listing
+        // has no scrub set: the environment's managed values are the ones this
+        // process could have handed the adapter, and they are enough to scrub.
+        return failure("call_failed", { message: sanitize(error, environmentSecrets()) }, { availableLabels })
     }
     const secrets = credentialSecrets(entries)
     const active = entries.filter((entry) => isObject(entry) && entry.active === true)
@@ -163,43 +239,48 @@ async function removeCredential(client, debug) {
 
     if (active.length === 0) {
         debug("credential.remove: no active credential")
-        return failure("no_active", {}, { activeOpenCodeIds: [] })
+        return failure("no_active", {}, { activeOpenCodeIds: [], availableLabels })
     }
     if (opencodeActive.length === 0) {
         debug("credential.remove: active credential belongs to another integration")
-        return failure("foreign_integration")
+        return failure("foreign_integration", {}, { availableLabels })
     }
     if (opencodeActive.length > 1) {
         debug(`credential.remove: ambiguous active opencode credentials count=${opencodeActive.length}`)
-        return failure("ambiguous_active")
+        return failure("ambiguous_active", {}, { availableLabels })
     }
 
     const target = opencodeActive[0]
     const label = typeof target.label === "string" ? target.label : ""
-    if (!KEY_LABELS.has(label)) {
+    if (!isManagedLabel(label)) {
         debug("credential.remove: the active label is outside the managed set")
-        return failure("foreign_label")
+        return failure("foreign_label", {}, { availableLabels })
     }
     const key = typeof process.env[label] === "string" ? process.env[label] : ""
     if (!key) {
         debug("credential.remove: the active label has no value in the TUI environment")
-        return failure("no_env")
+        return failure("no_env", {}, { availableLabels })
     }
 
     try {
         await call(() => client.credential.remove({ credentialID: target.id }))
     } catch (error) {
-        return failure("call_failed", { message: sanitize(error, secrets) })
+        return failure("call_failed", { message: sanitize(error, secrets) }, { availableLabels })
     }
 
     debug(`credential.remove: removed credentialID=${String(target.id)}`)
     return success({
         credential: { id: target.id, label, integrationID: target.integrationID },
+        availableLabels,
     })
 }
 
 /**
  * Install (or reuse) the credential for one label.
+ *
+ * The label must be a managed one (`isManagedLabel`): a reply naming any other
+ * environment variable is refused `foreign_label` before the value is read, so
+ * the install path enforces the same invariant as `credential.remove`.
  *
  * Idempotent: a retry after a lost reply lists first and activates the entry
  * that already carries the same label/integration instead of creating a
@@ -214,7 +295,11 @@ async function installCredential(client, body, debug) {
     const label = typeof body?.label === "string" ? body.label : ""
     const integrationID =
         typeof body?.integrationID === "string" && body.integrationID ? body.integrationID : OPENCODE_INTEGRATION
-    const key = label && typeof process.env[label] === "string" ? process.env[label] : ""
+    if (!isManagedLabel(label)) {
+        debug("credential.install: label is outside the managed set")
+        return failure("foreign_label")
+    }
+    const key = typeof process.env[label] === "string" ? process.env[label] : ""
     if (!key) {
         debug("credential.install: label has no value in the TUI environment")
         return failure("no_env")
@@ -786,7 +871,10 @@ const handlerFor = (implementation) => async (body, reply) => {
     try {
         outcome = await implementation(body ?? {})
     } catch (error) {
-        outcome = failure("call_failed", { message: messageOf(error) })
+        // A handler that escaped its own guards still may not echo a key: the
+        // environment's managed values are the scrub set here, because the
+        // failure may have happened before any listing was available.
+        outcome = failure("call_failed", { message: sanitize(error, environmentSecrets()) })
     }
     try {
         reply?.(body?.id, outcome.ok, outcome.payload)
