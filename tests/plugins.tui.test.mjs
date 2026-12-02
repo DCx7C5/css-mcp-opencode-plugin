@@ -464,14 +464,33 @@ function fakeStrip(
     }
 }
 
-/** A client whose `session.fork` maps old ids to new ones, or refuses them. */
-function forkClient(calls, { forks = {}, failFor = [], missing = false } = {}) {
+/** A promise whose resolver is exposed, so a test can settle it by hand. */
+function deferred() {
+    let resolve
+    const promise = new Promise((settle) => {
+        resolve = settle
+    })
+    return { promise, resolve }
+}
+
+/**
+ * A client whose `session.fork` maps old ids to new ones, or refuses them.
+ *
+ * `gates` holds a `deferred()` per session id: a gated fork records its call and
+ * then waits for that gate, so the test decides the order the forks settle in.
+ * `settled` collects each id as its fork resolves — the evidence a test needs to
+ * prove the stagger it set up actually happened.
+ */
+function forkClient(calls, { forks = {}, failFor = [], missing = false, gates = {}, settled } = {}) {
     return {
         session: missing
             ? {}
             : {
                   async fork({ sessionID }) {
                       calls.push({ method: "fork", sessionID })
+                      const gate = gates[sessionID]
+                      if (gate) await gate.promise
+                      settled?.push(sessionID)
                       if (failFor.includes(sessionID)) throw new Error(`fork refused ${sessionID}`)
                       const toSessionID = forks[sessionID]
                       return toSessionID === undefined ? {} : { id: toSessionID }
@@ -547,6 +566,63 @@ test("tabs.fork swaps each tab onto its fork and focuses the pre-cycle active fo
         strip.list().map((tab) => tab.sessionID),
         ["ses_one_fork", "ses_two_fork"],
         "each fork tab took its old tab's slot",
+    )
+})
+
+test("tabs.fork keeps `moves` in strip order when the forks settle in reverse", async () => {
+    const calls = []
+    const settled = []
+    const gates = { ses_one: deferred(), ses_two: deferred(), ses_three: deferred() }
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: { ses_one: "ses_one_fork", ses_two: "ses_two_fork", ses_three: "ses_three_fork" },
+            gates,
+            settled,
+        }),
+        tabs: fakeStrip(calls, {
+            tabs: [
+                { sessionID: "ses_one", active: true },
+                { sessionID: "ses_two", active: false },
+                { sessionID: "ses_three", active: false },
+            ],
+        }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    // Pass 1 issues all three forks before any of them settles; release the
+    // gates last-to-first so completion order is the reverse of the strip.
+    const pending = invoke(handlers, "tabs.fork", { id: "tf26" })
+    await delay(0)
+    gates.ses_three.resolve()
+    await delay(0)
+    gates.ses_two.resolve()
+    await delay(0)
+    gates.ses_one.resolve()
+    const reply = await pending
+
+    assert.deepEqual(
+        settled,
+        ["ses_three", "ses_two", "ses_one"],
+        "the forks really settled in reverse strip order",
+    )
+    assert.deepEqual(
+        reply.payload.moves,
+        [
+            { fromSessionID: "ses_one", toSessionID: "ses_one_fork" },
+            { fromSessionID: "ses_two", toSessionID: "ses_two_fork" },
+            { fromSessionID: "ses_three", toSessionID: "ses_three_fork" },
+        ],
+        "`moves` is assembled in strip order, never in fork-completion order",
+    )
+    assert.deepEqual(
+        calls.filter((call) => call.method === "open"),
+        [
+            { method: "open", sessionID: "ses_one_fork" },
+            { method: "open", sessionID: "ses_two_fork" },
+            { method: "open", sessionID: "ses_three_fork" },
+        ],
+        "pass 2 opens each fork in strip order, not in the order its fork settled",
     )
 })
 
