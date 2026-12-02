@@ -830,6 +830,14 @@ async function forkTabs(client, tabs, data, debug) {
     const degraded = []
     const unclosed = []
 
+    // Pass 1 — fork every eligible target at once. `session.fork` creates a
+    // session and leaves NO tab behind, so this pass mutates no strip state:
+    // the targets, the pre-cycle active tab and the remembered focus read above
+    // are still the pre-cycle facts when passes 2 and 3 consume them. The
+    // subagent and lineage guards run here so a target the serial loop skipped
+    // is never forked, and `allSettled` keeps one refused fork from aborting
+    // the rest.
+    const forkable = []
     for (const fromSessionID of targets) {
         if (isSubagentSession(data, fromSessionID)) {
             skipped.push(fromSessionID)
@@ -840,7 +848,29 @@ async function forkTabs(client, tabs, data, debug) {
             lineage.push(fromSessionID)
             continue
         }
+        forkable.push(fromSessionID)
+    }
+    const settled = await Promise.allSettled(
+        forkable.map(async (fromSessionID) =>
+            forkedSessionId(await call(() => client.session.fork({ sessionID: fromSessionID }))),
+        ),
+    )
+    // Keyed by INPUT POSITION, never by completion: `allSettled` answers in
+    // input order, so a fork that settles first cannot take another target's
+    // slot here.
+    const forked = new Map()
+    settled.forEach((outcome, position) => {
+        forked.set(
+            forkable[position],
+            outcome.status === "fulfilled" ? { toSessionID: outcome.value } : { error: messageOf(outcome.reason) },
+        )
+    })
 
+    // Pass 2 — open then move, one target at a time in `targets` order: both
+    // mutate the strip, so they stay serial exactly as before.
+    /** @type {Array<{ fromSessionID: string, toSessionID: string, moveState: string }>} */
+    const opened = []
+    for (const fromSessionID of forkable) {
         // Re-read per target: a degraded move leaves the fork tab at the end
         // of the strip, so an index captured earlier would name another tab.
         let index = -1
@@ -855,14 +885,14 @@ async function forkTabs(client, tabs, data, debug) {
             continue
         }
 
-        let toSessionID
-        try {
-            toSessionID = forkedSessionId(await call(() => client.session.fork({ sessionID: fromSessionID })))
-        } catch (error) {
-            debug(`tabs.fork: fork failed for ${fromSessionID}: ${messageOf(error)}`)
-            failed.push({ fromSessionID, error: messageOf(error) })
+        const fork = forked.get(fromSessionID)
+        if (fork === undefined) continue // unreachable: every forkable id was settled
+        if ("error" in fork) {
+            debug(`tabs.fork: fork failed for ${fromSessionID}: ${fork.error}`)
+            failed.push({ fromSessionID, error: fork.error })
             continue
         }
+        const toSessionID = fork.toSessionID
         if (!toSessionID) {
             debug(`tabs.fork: fork returned no session id for ${fromSessionID}`)
             failed.push({ fromSessionID, error: "session.fork returned no session id" })
@@ -911,9 +941,16 @@ async function forkTabs(client, tabs, data, debug) {
             }
         }
 
-        // Close is verified, never trusted: the strip may queue the removal or
-        // refuse silently. `closeTab` re-reads, retries once, and falls back to
-        // the TUI's own close command before calling the tab unclosed.
+        opened.push({ fromSessionID, toSessionID, moveState })
+    }
+
+    // Pass 3 — the verified close, one old tab at a time in the SAME order the
+    // targets were listed: `moves` is assembled here and only here, so the
+    // pairs reach `restoreOrder` in pre-cycle order. In fork-completion order
+    // they would permute the strip it is asked to rebuild (row 3431).
+    // `closeTab` re-reads, retries once, and falls back to the TUI's own close
+    // command before calling the tab unclosed.
+    for (const { fromSessionID, toSessionID, moveState } of opened) {
         const closed = await closeTab(tabs, fromSessionID, debug)
         if (closed.leftover) {
             debug(`tabs.fork: ${fromSessionID} → ${toSessionID} still open: ${closed.leftover}`)

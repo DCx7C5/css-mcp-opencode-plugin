@@ -529,13 +529,17 @@ test("tabs.fork swaps each tab onto its fork and focuses the pre-cycle active fo
         },
     })
     assert.deepEqual(calls, [
+        // Pass 1 issues both forks before pass 2 opens anything, and pass 3
+        // closes both old tabs only after every open/move is through.
         { method: "fork", sessionID: "ses_one" },
+        { method: "fork", sessionID: "ses_two" },
         { method: "open", sessionID: "ses_one_fork" },
         { method: "move", sessionID: "ses_one_fork", index: 0 },
-        { method: "close", sessionID: "ses_one" },
-        { method: "fork", sessionID: "ses_two" },
         { method: "open", sessionID: "ses_two_fork" },
-        { method: "move", sessionID: "ses_two_fork", index: 1 },
+        // Re-read against the mid-swap strip: `ses_two` now sits at 2, so its
+        // fork takes that slot and the old tab leaves it in pass 3.
+        { method: "move", sessionID: "ses_two_fork", index: 2 },
+        { method: "close", sessionID: "ses_one" },
         { method: "close", sessionID: "ses_two" },
         { method: "focus", sessionID: "ses_one_fork" },
     ])
@@ -870,11 +874,13 @@ test("tabs.fork re-reads the old tab's index per target after a degraded move", 
         calls.filter((call) => call.method === "move"),
         [
             { method: "move", sessionID: "ses_one_fork", index: 0 },
-            { method: "move", sessionID: "ses_two_fork", index: 0 },
+            // Re-read in pass 2, before any close runs: `ses_two` still sits at
+            // 1 while the refused fork tab is appended behind it.
+            { method: "move", sessionID: "ses_two_fork", index: 1 },
             { method: "move", sessionID: "ses_one_fork", index: 0 },
             { method: "move", sessionID: "ses_two_fork", index: 1 },
         ],
-        "the second target moves to its own current index (0); the order pass retries the refused slot, then splices the other fork",
+        "the second target moves to its own current index (1); the order pass retries the refused slot, then splices the other fork",
     )
     assert.deepEqual(
         strip.list().map((tab) => tab.sessionID),
