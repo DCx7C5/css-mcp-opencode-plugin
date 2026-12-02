@@ -28,10 +28,13 @@
  *    without stopping the swap, verifies each close by re-reading the strip
  *    (one retry, then the TUI's own close command — skipped when the old tab
  *    cannot be focused), reports a tab it could not prove closed under
- *    `failed`/`unclosed`, leaves a lineage source alone, focuses only the
- *    pre-cycle active tab's fork after the loop (a refused focus is degraded),
- *    answers `tabs_disabled` for a strip that is off or unreadable, and always
- *    replies with all six arrays — `{moves, failed, skipped, lineage, degraded,
+ *    `failed`/`unclosed`, leaves a lineage source alone, restores the strip's
+ *    pre-cycle order after the loop and focuses the tab the user was on before
+ *    the incident — its fork when it was swapped, the tab itself when its fork
+ *    was skipped or failed, and a remembered focus when the strip comes back
+ *    with no active tab (a refused focus is degraded) — answers
+ *    `tabs_disabled` for a strip that is off or unreadable, and always replies
+ *    with all six arrays — `{moves, failed, skipped, lineage, degraded,
  *    unclosed}`.
  */
 import { test } from "node:test"
@@ -43,7 +46,7 @@ import {
     tabPayload,
     TABS_INTERVAL_MS,
 } from "../plugins/tui-tabs.js"
-import { createTuiControlHandlers } from "../plugins/tui-control.js"
+import { createTuiControlHandlers, noteFocusedTab, resetFocusedTab } from "../plugins/tui-control.js"
 import { PLUGIN_PREFIX, timeouts } from "../plugins/transport.js"
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -127,6 +130,33 @@ test("createTabsPusher sends e:tabs without waiting", async () => {
     assert.equal(calls[0][2], timeouts.pipeline)
     assert.deepEqual(calls[0][3], { wait: false, prefix: PLUGIN_PREFIX.events })
     assert.equal(PLUGIN_PREFIX.events, "e")
+})
+
+test("createTabsPusher remembers the focused tab for the post-incident restore", async () => {
+    resetFocusedTab()
+    const { context } = fakeContext({ tabs: measuredTabs })
+    const push = createTabsPusher(context, async () => {})
+    await push()
+
+    // A strip handed back with no `active` flag is what a restarted server
+    // returns; only the publisher's memory still names the tab the user was on,
+    // so the fork of that tab gets the cursor back (row 3432).
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork" } }),
+        tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: false }] }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf25" })
+    assert.deepEqual(reply.payload.degraded, [])
+    assert.deepEqual(
+        calls.filter((call) => call.method === "focus"),
+        [{ method: "focus", sessionID: "ses_one_fork" }],
+        "the publisher's tick is what seeds the restore",
+    )
+    resetFocusedTab()
 })
 
 test("createTabsPusher never throws when the transport rejects", async () => {
@@ -741,7 +771,11 @@ test("tabs.fork reports a tab failed at open when the strip answers false", asyn
     assert.deepEqual(reply.payload.unclosed, [], "a fork tab that was never opened leaves nothing unclosed")
     assert.ok(!calls.some((call) => call.method === "close"), "the old tab is never closed when the fork tab was not opened")
     assert.ok(!calls.some((call) => call.method === "move"), "no move runs for a fork tab that was never opened")
-    assert.ok(!calls.some((call) => call.method === "focus"), "focus never runs when no fork tab exists")
+    assert.deepEqual(
+        calls.filter((call) => call.method === "focus"),
+        [{ method: "focus", sessionID: "ses_one" }],
+        "the tab the user was on is focused again even though its fork was never opened (row 3432)",
+    )
 })
 
 test("tabs.fork degrades a strip without `tabs.move` and still completes the swap", async () => {
@@ -837,14 +871,110 @@ test("tabs.fork re-reads the old tab's index per target after a degraded move", 
         [
             { method: "move", sessionID: "ses_one_fork", index: 0 },
             { method: "move", sessionID: "ses_two_fork", index: 0 },
+            { method: "move", sessionID: "ses_one_fork", index: 0 },
+            { method: "move", sessionID: "ses_two_fork", index: 1 },
         ],
-        "the second target moves to its own current index (0), not the snapshot's 1",
+        "the second target moves to its own current index (0); the order pass retries the refused slot, then splices the other fork",
     )
     assert.deepEqual(
         strip.list().map((tab) => tab.sessionID),
-        ["ses_two_fork", "ses_one_fork"],
-        "the second fork took the slot the first target's degraded move left behind",
+        ["ses_one_fork", "ses_two_fork"],
+        "the pre-cycle order is restored even though the first target's move was refused (row 3431)",
     )
+})
+
+test("tabs.fork restores the pre-cycle order around a skipped tab", async () => {
+    const calls = []
+    const strip = fakeStrip(calls, {
+        tabs: [
+            { sessionID: "ses_left", active: false },
+            { sessionID: "ses_child", active: false },
+            { sessionID: "ses_mid", active: false },
+            { sessionID: "ses_right", active: true },
+        ],
+        // The MIDDLE target's slot move is refused, so its fork stays appended
+        // and the target after it takes the wrong slot. Without the order pass
+        // the strip comes back permuted around the skipped tab.
+        refuseOn: (method, sessionID) => method === "move" && sessionID === "ses_mid_fork",
+    })
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: {
+                ses_left: "ses_left_fork",
+                ses_child: "ses_child_fork",
+                ses_mid: "ses_mid_fork",
+                ses_right: "ses_right_fork",
+            },
+        }),
+        tabs: strip,
+        data: sessionState({ ses_child: { parentID: "ses_left", id: "ses_child" } }),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf22" })
+    assert.deepEqual(reply.payload.skipped, ["ses_child"], "the subagent tab is not forked")
+    assert.deepEqual(
+        strip.list().map((tab) => tab.sessionID),
+        ["ses_left_fork", "ses_child", "ses_mid_fork", "ses_right_fork"],
+        "the skipped middle tab keeps its slot and every fork takes its own (row 3431)",
+    )
+})
+
+test("tabs.fork focuses a skipped tab the user was on, never stranding the cursor", async () => {
+    const calls = []
+    const strip = fakeStrip(calls, {
+        tabs: [
+            { sessionID: "ses_child", active: true },
+            { sessionID: "ses_parent", active: false },
+        ],
+    })
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_child: "ses_child_fork", ses_parent: "ses_parent_fork" } }),
+        tabs: strip,
+        data: sessionState({ ses_child: { parentID: "ses_parent", id: "ses_child" } }),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf23" })
+    assert.deepEqual(reply.payload.skipped, ["ses_child"], "the active tab is a subagent and is not forked")
+    assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_parent", toSessionID: "ses_parent_fork" }])
+    assert.deepEqual(
+        calls.filter((call) => call.method === "focus"),
+        [{ method: "focus", sessionID: "ses_child" }],
+        "the skipped tab is focused by its own id, because it is still what the user was looking at (row 3432)",
+    )
+    assert.equal(calls.at(-1).method, "focus", "the focus restore is the last call of the cycle")
+})
+
+test("tabs.fork restores the remembered focus when the strip comes back with no active tab", async () => {
+    resetFocusedTab()
+    noteFocusedTab("ses_one")
+    const calls = []
+    const strip = fakeStrip(calls, {
+        tabs: [
+            { sessionID: "ses_one", active: false },
+            { sessionID: "ses_two", active: false },
+        ],
+    })
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork", ses_two: "ses_two_fork" } }),
+        tabs: strip,
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf24" })
+    assert.deepEqual(
+        reply.payload.degraded,
+        [],
+        "a strip with no active flag still restores the pre-incident focus from memory",
+    )
+    assert.deepEqual(
+        calls.filter((call) => call.method === "focus"),
+        [{ method: "focus", sessionID: "ses_one_fork" }],
+        "the remembered tab's fork gets the cursor",
+    )
+    resetFocusedTab()
 })
 
 test("tabs.fork retries a close the strip did not apply and then reports the tab moved", async () => {

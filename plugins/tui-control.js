@@ -26,6 +26,41 @@
  */
 import { onPush } from "./transport.js"
 
+/**
+ * The last tab any published strip reported as focused, from the most recent
+ * `tabs` tick. The publisher feeds it continuously (module state, not a wire
+ * field), so it still names the tab the user was looking at when an incident
+ * restarted the server — even when the restarted strip comes back with a
+ * different `active` flag, and even when the user's tab is one the cycle
+ * refuses to fork (a skipped subagent tab, a lineage source, a failed open).
+ * It lives here, in the plugin process, not in the server: the server is what
+ * an incident restarts, so this is the only record that outlives it.
+ * `tabs.fork` snapshots it ONCE, before it mutates anything, because a publish
+ * landing between two `await`s above would otherwise overwrite it with a tab
+ * the cycle had just opened (row 3432).
+ */
+let lastFocusedSessionID = ""
+
+/**
+ * Record the session id a published strip reported as focused.
+ *
+ * A blank or non-string id is ignored, so an empty strip or a draft tab never
+ * erases the last real focus — the memory is the fallback when the live strip
+ * cannot answer.
+ * @param {unknown} sessionID
+ */
+export function noteFocusedTab(sessionID) {
+    if (typeof sessionID !== "string") return
+    const id = sessionID.trim()
+    if (id) lastFocusedSessionID = id
+}
+
+/** Forget the remembered focus (test isolation only). */
+export function resetFocusedTab() {
+    lastFocusedSessionID = ""
+}
+
+
 /** The base names whose values may be installed from the TUI environment. */
 const KEY_BASES = ["OPENCODE_API_TOKEN", "OPENCODE_API_KEY"]
 
@@ -209,8 +244,10 @@ const isActiveOpencode = (entry) =>
  * never saw.
  *
  * The guards are ordered before any mutation: a foreign active identity, an
- * ambiguous opencode set or a label this side cannot manage must leave every
- * credential exactly as it was. Zero active entries is the normal state of a
+ * ambiguous opencode set or a label this side cannot manage leave every
+ * credential untouched by the removal channel. The caller may still install a
+ * managed label afterwards — this side's contract covers the removal only, not
+ * what the brain does next. Zero active entries is the normal state of a
  * retried command whose first reply was lost, so the reply carries the (empty)
  * `activeOpenCodeIds` snapshot for the brain to reconcile.
  *
@@ -609,11 +646,24 @@ async function closeSessionTab(tabs, body, debug) {
  * carries no `tui` namespace, so there is no command fallback (row 2739) — and
  * a refusal on an id the strip no longer lists is the goal state.
  *
- * Focus happens once, after the loop, and only for the tab that was active
- * before the cycle: when that tab's pair closed cleanly, `tabs.focus(forkID)`
- * puts the cursor on its fork. A refused or throwing focus is `degraded` with
- * `step: "focus"`. No other tab is focused — a per-tab focus would steal the
- * cursor on every iteration.
+ * Focus happens once, after the loop and after the order pass, and always for
+ * the tab the user was on before the incident: its fork when that tab was
+ * swapped, and the tab itself when its fork was skipped, left as a lineage
+ * source or never opened. Two sources name it — the strip's `active` flag, read
+ * before the cycle, and the `tabs` publisher's remembered focus
+ * (:func:`noteFocusedTab`), which is the one that survives a server restart
+ * handing the strip back with no active tab. A candidate the strip no longer
+ * holds defers to the other; only when neither resolves is the restore
+ * `degraded`, with `step: "focus"` — as is a refused or throwing focus. No
+ * other tab is focused — a per-tab focus would steal the cursor on every
+ * iteration.
+ *
+ * Order is restored once, after the loop: `tabs.open` appends, so a fork only
+ * reaches its old slot through `tabs.move`, and every move fallback leaves it
+ * at the end. The pass walks the pre-cycle order and moves only tabs that are
+ * out of slot (a clean cycle issues no extra move), substituting each old id
+ * for its fork where the swap completed; a refusal is `degraded` with
+ * `step: "order"` and never stops the cycle.
  *
  * The three failure kinds are distinct:
  *  - `failed` — `{fromSessionID, toSessionID, step, error}` for a measured
@@ -636,6 +686,84 @@ async function closeSessionTab(tabs, body, debug) {
  * @param {object | null | undefined} data
  * @param {(message: string) => void} debug
  */
+/**
+ * Put the strip back in its pre-cycle order, each old id substituted for its
+ * fork where that tab's swap completed.
+ *
+ * Order is part of the swap's contract, not a side effect of it: `tabs.open`
+ * appends, so the tab only reaches its old slot through `tabs.move`, and every
+ * fallback above a failed move leaves the fork at the end. A strip whose
+ * targets are interleaved with skipped tabs therefore comes back permuted, and
+ * the next cycle inherits the permutation. The pass runs once, after the loop,
+ * selection-sort style: walk the desired order and move only the tabs that are
+ * not already in their slot, so a clean cycle issues no extra move at all. A
+ * refused or throwing move is `degraded` (`{sessionID, step: "order", error}`)
+ * and the remaining slots are still attempted — a cosmetic restore never stops
+ * the cycle.
+ *
+ * @param {object} tabs
+ * @param {string[]} desiredOrder
+ * @param {Array<object>} degraded
+ * @param {(message: string) => void} debug
+ */
+async function restoreOrder(tabs, desiredOrder, degraded, debug) {
+    if (desiredOrder.length < 2) return
+    let current
+    try {
+        current = tabs.list()
+    } catch {
+        return
+    }
+    if (!Array.isArray(current)) return
+    const present = new Set(current.map((tab) => tabSessionID(tab)).filter(Boolean))
+    const wanted = desiredOrder.filter((sessionID) => present.has(sessionID))
+    if (wanted.length < 2) return
+
+    if (typeof tabs.move !== "function") {
+        const actual = current.map((tab) => tabSessionID(tab)).filter(Boolean).slice(0, wanted.length)
+        if (actual.join("\u0000") === wanted.join("\u0000")) return
+        debug("tabs.fork: order degraded: tabs.move unavailable")
+        degraded.push({ step: "order", error: "tabs.move unavailable" })
+        return
+    }
+
+    let moved = 0
+    for (let index = 0; index < wanted.length; index += 1) {
+        const sessionID = wanted[index]
+        // Re-read per slot: every move re-splices the strip, so an index read
+        // once would name the wrong tab after the first refusal.
+        let at = -1
+        try {
+            const live = tabs.list()
+            if (Array.isArray(live)) at = live.findIndex((tab) => tabSessionID(tab) === sessionID)
+        } catch {
+            at = -1
+        }
+        if (at < 0 || at === index) continue
+        try {
+            if ((await tabs.move(sessionID, index)) === false) {
+                const reason = `tabs.move refused ${sessionID} at index ${index}`
+                debug(`tabs.fork: order degraded: ${reason}`)
+                // The same refusal may already be on the reply from the slot
+                // placement above; one entry per cause keeps the diagnostic
+                // surface readable.
+                if (!degraded.some((entry) => entry.error === reason)) {
+                    degraded.push({ sessionID, step: "order", error: reason })
+                }
+                continue
+            }
+            moved += 1
+        } catch (error) {
+            const reason = messageOf(error)
+            debug(`tabs.fork: order degraded: ${reason}`)
+            if (!degraded.some((entry) => entry.error === reason)) {
+                degraded.push({ sessionID, step: "order", error: reason })
+            }
+        }
+    }
+    if (moved > 0) debug(`tabs.fork: order restored, moved=${moved}`)
+}
+
 async function forkTabs(client, tabs, data, debug) {
     let list
     try {
@@ -669,6 +797,11 @@ async function forkTabs(client, tabs, data, debug) {
         openIds.add(sessionID)
         if (!activeFrom && tab.active === true) activeFrom = sessionID
     }
+
+    // Snapshot the remembered focus before the first mutation: a publish that
+    // lands between two `await`s below would otherwise overwrite the memory
+    // with a tab this very cycle opened.
+    const rememberedFocus = lastFocusedSessionID
 
     // A lineage source is an open id another open tab names as its fork
     // source: its fork tab is already on the strip. The guards keep a missing
@@ -794,34 +927,68 @@ async function forkTabs(client, tabs, data, debug) {
         moves.push({ fromSessionID, toSessionID })
     }
 
-    // Focus once, after the loop, and only for the tab that was active before
-    // the cycle — its fork now sits in that slot.
-    if (activeFrom) {
-        const pair = moves.find((move) => move.fromSessionID === activeFrom)
-        if (pair) {
-            try {
-                if ((await tabs.focus(pair.toSessionID)) === false) {
-                    const reason = `tabs.focus refused ${pair.toSessionID}`
-                    debug(`tabs.fork: focus of ${pair.toSessionID} degraded: ${reason}`)
-                    degraded.push({
-                        fromSessionID: pair.fromSessionID,
-                        toSessionID: pair.toSessionID,
-                        step: "focus",
-                        error: reason,
-                    })
-                } else {
-                    debug(`tabs.fork: focused ${pair.toSessionID} (fork of the active ${pair.fromSessionID})`)
-                }
-            } catch (error) {
-                const reason = messageOf(error)
-                debug(`tabs.fork: focus of ${pair.toSessionID} degraded: ${reason}`)
-                degraded.push({
-                    fromSessionID: pair.fromSessionID,
-                    toSessionID: pair.toSessionID,
-                    step: "focus",
-                    error: reason,
-                })
+    // Order first, then focus: a move can activate a tab, so the cursor is set
+    // only once the strip is back in its pre-cycle shape.
+    const forkOf = new Map(moves.map((move) => [move.fromSessionID, move.toSessionID]))
+    await restoreOrder(
+        tabs,
+        targets.map((sessionID) => forkOf.get(sessionID) ?? sessionID),
+        degraded,
+        debug,
+    )
+
+    // Focus once, after the loop, and always for the tab the user was on before
+    // the incident — its fork when that tab was swapped, the tab itself when it
+    // was skipped, left as a lineage source or never opened. Two sources name
+    // it: the strip's own `active` flag, read before the cycle, and the
+    // publisher's remembered focus, which is the one that survives a server
+    // restart handing the strip back with no active tab at all (row 3432). A
+    // candidate the strip no longer holds defers to the other, and only when
+    // neither resolves is the restore reported degraded. Focusing nothing
+    // strands the cursor on whichever tab `open`/`move`/`close` touched last,
+    // which is the cosmetic defect this exists for.
+    const focusCandidates = []
+    for (const source of [activeFrom, rememberedFocus]) {
+        if (!source) continue
+        if (focusCandidates.some((candidate) => candidate.from === source)) continue
+        focusCandidates.push({ from: source, to: forkOf.get(source) ?? source })
+    }
+    let listed
+    try {
+        const live = tabs.list()
+        listed = Array.isArray(live) ? live.map((entry) => tabSessionID(entry)).filter(Boolean) : null
+    } catch {
+        listed = null
+    }
+    let focus = null
+    if (listed === null) {
+        // An unreadable strip cannot be checked, so the first candidate is
+        // trusted: a refused focus is reported, a skipped restore is silent.
+        focus = focusCandidates[0] ?? null
+    } else if (listed.length === 0) {
+        debug("tabs.fork: no focus restore — the strip is empty")
+    } else {
+        focus = focusCandidates.find((candidate) => listed.includes(candidate.to)) ?? null
+        if (focus === null && focusCandidates.length > 0) {
+            const missing = focusCandidates[0]
+            const reason = `${missing.to} is not on the strip`
+            debug(`tabs.fork: focus of ${missing.to} degraded: ${reason}`)
+            degraded.push({ fromSessionID: missing.from, toSessionID: missing.to, step: "focus", error: reason })
+        }
+    }
+    if (focus !== null) {
+        try {
+            if ((await tabs.focus(focus.to)) === false) {
+                const reason = `tabs.focus refused ${focus.to}`
+                debug(`tabs.fork: focus of ${focus.to} degraded: ${reason}`)
+                degraded.push({ fromSessionID: focus.from, toSessionID: focus.to, step: "focus", error: reason })
+            } else {
+                debug(`tabs.fork: focused ${focus.to} (restored tab for ${focus.from})`)
             }
+        } catch (error) {
+            const reason = messageOf(error)
+            debug(`tabs.fork: focus of ${focus.to} degraded: ${reason}`)
+            degraded.push({ fromSessionID: focus.from, toSessionID: focus.to, step: "focus", error: reason })
         }
     }
 

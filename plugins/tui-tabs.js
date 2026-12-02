@@ -13,7 +13,7 @@
  * the logic separate lets `node --test` exercise it without that package.
  */
 import { PLUGIN_PREFIX, rpc, startBridge, timeouts } from "./transport.js"
-import { registerTuiControl } from "./tui-control.js"
+import { registerTuiControl, noteFocusedTab } from "./tui-control.js"
 
 /** Republish cadence: tabs change on open/close/focus, not on every token. */
 export const TABS_INTERVAL_MS = 15000
@@ -66,6 +66,11 @@ export function tabPayload(context) {
  * tests; a transport failure (or a missing brain) must never escape a TUI
  * event handler.
  *
+ * The push also feeds the focus memory in `tui-control.js`: this tick is the
+ * only place the strip's `active` flag is observed while nothing is mutating
+ * it, so it is what `tabs.fork` restores the cursor to after an incident
+ * restarted the server and the strip came back without an active tab.
+ *
  * @param {object | null | undefined} context
  * @param {typeof rpc} [send]
  * @returns {() => Promise<void>}
@@ -75,6 +80,12 @@ export function createTabsPusher(context, send = rpc) {
         try {
             const payload = tabPayload(context)
             if (payload === null) return
+            // Feed the focus memory before the wire call: this is the only
+            // place the strip's `active` flag is observed while nothing is
+            // mutating it, so it is what survives a server restart for the
+            // post-fork focus restore (row 3432).
+            const focused = payload.tabs.find((tab) => tab.active && tab.sessionID)
+            if (focused?.sessionID) noteFocusedTab(focused.sessionID)
             await send("tabs", payload, timeouts.pipeline, { wait: false, prefix: PLUGIN_PREFIX.events })
         } catch {
             // Metadata only: a dead socket is the normal no-brain state, and

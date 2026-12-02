@@ -363,6 +363,11 @@ throwing `list()`/`enabled()`, or a non-array result suppresses the send
 entirely. Transport failures are swallowed — the TUI part is metadata only and
 never blocks or breaks a session.
 
+Each publish also records the tab it saw `active` into `tui-control.js`'s focus
+memory. That memory lives in the plugin process, not the server, so it is the
+only record that outlives a server restart: `tabs.fork` restores the cursor to
+it when the strip comes back with no active tab.
+
 `plugins/tui.js` only calls `Plugin.define(...)`; the definition and payload
 builder live in `plugins/tui-tabs.js` so `node --test` can exercise them without
 the runtime-only `@opencode/plugin/tui` package. A real TUI run (opencode 2.2.5,
@@ -386,9 +391,18 @@ unclosed}`):
   is re-read per tab, because a degraded move shifts the strip;
 - leaves a lineage source alone (an open tab another open tab names as its
   `fork.sessionID`) and reports it under `lineage`; only the leaf is forked;
-- focuses once, after the loop, and only the pre-cycle active tab's fork;
+- focuses once, last, and on the tab the user was on **before the incident** —
+  its fork when it was swapped, the tab itself when it was skipped, left as a
+  lineage source or never opened — falling back to the focus the `tabs`
+  publisher remembered, which is what survives a server restart handing the
+  strip back with no active tab;
+- restores the strip's pre-cycle order after the loop: `tabs.open` appends, so
+  a fork only reaches its old slot through `tabs.move`, and every move fallback
+  leaves it at the end. One pass moves only out-of-slot tabs (a clean cycle
+  issues no extra move), substituting each old id for its fork;
 - treats a missing/refused/throwing `move` and a refused `focus` as `degraded`
-  (the swap still completes on open + close) and never opens a second tab;
+  (the swap still completes on open + close) and never opens a second tab; an
+  order or focus fallback is `degraded` with `step: "order"` / `step: "focus"`;
 - reports `failed` for a swap that did not complete: a fork-call failure is
   `{fromSessionID, error}`, an open refusal is `step: "open"` and is not
   `unclosed`, and an unverified close repeats the pair under `unclosed`.
@@ -542,8 +556,10 @@ uv run --group test pytest   # scripts/client.py smoke tests
 - `tests/plugins.tui.test.mjs` — TUI tab payload from both runtime shapes
   (2.2.5 `sessionID` and GUI `key`/`session.id`), drafts, disabled/missing/
   throwing strips, `e:tabs` body/options, event triggers and cleanup; the
-  `tabs.fork` swap (fork → open → move → verified close, one post-loop focus),
-  move refused/missing degraded, lineage leaves, the fresh-index re-read, open
+  `tabs.fork` swap (fork → open → move → verified close), the order restore
+  around a skipped tab, the pre-incident focus restore (a skipped tab, a
+  remembered focus), move refused/missing degraded, lineage leaves, the
+  fresh-index re-read, open
   refusal failed-only, close retry + a refused close on a gone id counted as
   the swap landing, and the `tabs.close` idempotent/retained path.
 - `tests/test_client.py` — `strip_plugin_prefix` unit tests (serve/stream
