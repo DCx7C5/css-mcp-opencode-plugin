@@ -383,26 +383,64 @@ part and the transport resolves each reply by id; besides the credential and
 per-session channels (`credential.remove`, `credential.install`,
 `session.fork`, `session.prompt`), this file owns the two tab channels.
 
+`credential.install` (body `{label, integrationID, value?}`) creates or reuses
+the entry for the label and activates it. The key is taken from `body.value`
+when the css-mcp brain supplies one — the server reads `OPENCODE_API_KEY` plus
+`_1`..`_5` from its own config, so the token travels over the local socket and
+is stored under the env-var-name label — and otherwise from
+`process.env[label]` in the TUI process. Either value is a secret: never echoed
+in a reply, never written to a log line, and scrubbed from adapter errors.
+
 `tabs.fork` (body `{}`, reply `{moves, failed, skipped, lineage, degraded,
 unclosed}`):
 
 - swaps every non-subagent tab onto its fork — `session.fork` → `tabs.open` →
-  `tabs.move(forkID, oldIndex)` → verified close of the old tab; the old index
-  is re-read per tab, because a degraded move shifts the strip;
+  `tabs.move(forkID, oldIndex)` → focus the fork → stop the old session family
+  → verified close of the old tab; the old index is re-read per tab, because a
+  degraded move shifts the strip; the move waits (bounded) for the opened tab to
+  appear in `tabs.list()` first, because the runtime commits an opened tab
+  asynchronously and the adapter refuses a move for an id it does not list yet
+  (an immediate move refused every just-opened fork: 5 refusals, 0 successes);
 - leaves a lineage source alone (an open tab another open tab names as its
   `fork.sessionID`) and reports it under `lineage`; only the leaf is forked;
-- focuses once, last, and on the tab the user was on **before the incident** —
-  its fork when it was swapped, the tab itself when it was skipped, left as a
-  lineage source or never opened — falling back to the focus the `tabs`
-  publisher remembered, which is what survives a server restart handing the
-  strip back with no active tab;
+- focuses the fork before stopping its old family, so the cursor is already on
+  the surviving tab when the source session is aborted; a refused or throwing
+  focus is `degraded` and never stops the swap;
+- stops the old session family — the source plus every descendant whose parent
+  chain reaches it — with one hoisted `client.session.list()` snapshot and a
+  sequential, best-effort `client.session.abort` per id. Ids this cycle created,
+  every lineage source and every skipped subagent tab are never aborted, nor any
+  chain through one (aborting a kept tab's children would gut the tab that
+  stays); a refused `session.abort` is reported as `degraded {sessionID, step:
+  "abort"}` and still closes the tab, a missing/throwing/unrecognized listing
+  degrades every target to its source alone and is reported as `degraded {step:
+  "sessions"}`, and an absent `session.abort` stops nothing (the one way this
+  leg could silently no-op, so it is logged);
+- focuses once more, last, and on the tab the user was on **before the
+  incident** — its fork when it was swapped, the tab itself when it was
+  skipped, left as a lineage source or never opened — falling back to the focus
+  the `tabs` publisher remembered, which is what survives a server restart
+  handing the strip back with no active tab;
 - restores the strip's pre-cycle order after the loop: `tabs.open` appends, so
   a fork only reaches its old slot through `tabs.move`, and every move fallback
   leaves it at the end. One pass moves only out-of-slot tabs (a clean cycle
   issues no extra move), substituting each old id for its fork;
 - treats a missing/refused/throwing `move` and a refused `focus` as `degraded`
   (the swap still completes on open + close) and never opens a second tab; an
-  order or focus fallback is `degraded` with `step: "order"` / `step: "focus"`;
+  order or focus fallback is `degraded` with `step: "order"` / `step: "focus"`,
+  and the two stop-leg degradations above carry `step: "abort"` /
+  `step: "sessions"`;
+- proves each close with a bounded poll: the strip is re-read every 100 ms for
+  up to 3 s and the close is re-issued once at about 1 s, because a measured
+  cycle landed the close just past the old 150 ms retry window and a landed
+  close was reported as `step: "close"` (the brain then abandoned a live fork).
+  The per-tab pole is cut short by ONE cycle budget,
+  `FORK_REPLY_BUDGET_MS = 56 000` from the cycle's first strip read (the 60 s
+  reply timeout less a 4 s margin), shared with the open-settle wait; past the
+  deadline each wait does a single read and each close a single attempt, so a
+  strip whose closes never land answers `partial`/`failed` instead of
+  outgrowing the reply (the handler option `replyBudgetMs` shortens it in
+  tests);
 - reports `failed` for a swap that did not complete: a fork-call failure is
   `{fromSessionID, error}`, an open refusal is `step: "open"` and is not
   `unclosed`, and an unverified close repeats the pair under `unclosed`.
@@ -556,11 +594,19 @@ uv run --group test pytest   # scripts/client.py smoke tests
 - `tests/plugins.tui.test.mjs` — TUI tab payload from both runtime shapes
   (2.2.5 `sessionID` and GUI `key`/`session.id`), drafts, disabled/missing/
   throwing strips, `e:tabs` body/options, event triggers and cleanup; the
-  `tabs.fork` swap (fork → open → move → verified close), the order restore
+  `tabs.fork` swap (fork → open → move → focus fork → stop old family → verified
+  close), the order restore
   around a skipped tab, the pre-incident focus restore (a skipped tab, a
   remembered focus), move refused/missing degraded, lineage leaves, the
   fresh-index re-read, open
   refusal failed-only, close retry + a refused close on a gone id counted as
-  the swap landing, and the `tabs.close` idempotent/retained path.
+  the swap landing, the abort of the source and each descendant (never a fork
+  id, a lineage source or a skipped subagent inside the chain), focus-before-abort-before-close ordering, a close landing 700 ms after
+  the call, a refused abort still closing the tab, a client without
+  `session.list`/`session.abort` still swapping, the async-committed open wait,
+  the one shared 56 s reply budget across a 20-tab strip (close leg and
+  open-settle leg together), a refused abort and an unreadable `session.list`
+  reported on `degraded`, and the `tabs.close`
+  idempotent/retained path.
 - `tests/test_client.py` — `strip_plugin_prefix` unit tests (serve/stream
   decode paths in `scripts/client.py`).

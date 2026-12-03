@@ -2,22 +2,21 @@
  * TUI control consumers — quota-credential cycling, session control and
  * whole-strip tab forking.
  *
- * These channels run in the TUI plugin process: it is the only context whose
- * `process.env` carries the `OPENCODE_API_TOKEN*` / `OPENCODE_API_KEY*` values,
- * so credential install/remove must be answered here, and the only one that owns
- * a tab strip, so `tabs.fork` and `tabs.close` are answered here too. The server
- * process never sees those values, which is also why a key never crosses the
- * wire:
- * `credential.install` reads it from the local environment and only ever
- * sends it straight to the adapter's `credential.create`; `credential.remove`
- * discovers its target from the adapter listing and never accepts an id or a
- * label from the request.
+ * These channels run in the TUI plugin process: it owns the credential store
+ * and the only client, so credential install/remove must be answered here, and
+ * it owns a tab strip, so `tabs.fork` and `tabs.close` are answered here too.
+ * `credential.install` takes the key from the request body when the css-mcp
+ * brain supplies one (the server reads OPENCODE_API_KEY + _1.._5 from its own
+ * config, so the value travels over the local plugin socket), and falls back to
+ * `process.env[label]` in the TUI process; either value goes straight to the
+ * adapter's `credential.create`. `credential.remove` discovers its target from
+ * the adapter listing and never accepts an id or a label from the request.
  *
  * The module deliberately imports no runtime-only package — `onPush` comes
  * from the shared transport — so `node --test` can drive every branch with a
  * fake client and a fake environment.
  *
- * Secrets: a credential value enters this module only from
+ * Secrets: a credential value enters this module only from the request body or
  * `process.env[label]` (install) or an adapter listing (remove). It is never
  * copied into a reply, a log line or an error message; credential replies are
  * rebuilt from `id`/`label`/`integrationID`, so an adapter's `value` can never
@@ -321,8 +320,10 @@ async function removeCredential(client, debug) {
  *
  * Idempotent: a retry after a lost reply lists first and activates the entry
  * that already carries the same label/integration instead of creating a
- * duplicate. The key comes from the local environment only — a key in the
- * request body is ignored on purpose.
+ * duplicate. The key is taken from the request body when the brain supplies one
+ * (the css-mcp server reads OPENCODE_API_KEY + _1.._5 from its own config), and
+ * otherwise from the local environment: `process.env[label]`. Both are treated
+ * as secrets — never echoed in a reply, a log line or an error message.
  *
  * @param {object} client
  * @param {object} body
@@ -336,9 +337,11 @@ async function installCredential(client, body, debug) {
         debug("credential.install: label is outside the managed set")
         return failure("foreign_label")
     }
-    const key = typeof process.env[label] === "string" ? process.env[label] : ""
+    const supplied = typeof body?.value === "string" ? body.value : ""
+    const fromEnv = typeof process.env[label] === "string" ? process.env[label] : ""
+    const key = supplied || fromEnv
     if (!key) {
-        debug("credential.install: label has no value in the TUI environment")
+        debug("credential.install: label has no value in the request or the TUI environment")
         return failure("no_env")
     }
     const secrets = [key]
@@ -410,11 +413,91 @@ async function promptSession(client, body) {
     return success({})
 }
 
-/** How long a strip gets to apply a queued close before it is re-read. */
-const TAB_CLOSE_SETTLE_MS = 150
+/** How often a strip is re-read while waiting for a queued close to land. */
+const TAB_CLOSE_POLL_MS = 100
+
+/** When the one close retry is re-issued, measured from the first close. */
+const TAB_CLOSE_RETRY_MS = 1000
+
+/**
+ * How long a strip gets to apply a queued close before the tab is reported
+ * unclosed. A measured cycle (2026-12-03) closed the old tab a few hundred
+ * milliseconds after the first call, so the old 150 ms retry window reported a
+ * landed close as `step: "close"` and the brain then abandoned a live fork.
+ */
+const TAB_CLOSE_TIMEOUT_MS = 3000
+
+/**
+ * How long a just-opened fork tab gets to appear in `tabs.list()`, and how
+ * often it is re-read while waiting.
+ *
+ * `tabs.open` does NOT add the entry synchronously: the runtime hands the add
+ * to its persisted tab store, whose setter commits the new entry only after an
+ * awaited disk write (`await FR(...)` then `setStore`). The plugin adapter's
+ * `move` resolves the session's root and refuses (`false`) an id whose tab is
+ * not already listed, so an immediate `move` after `open` refused for every
+ * forked tab in the two measured incidents (5 refusals, 0 successes) even
+ * though the primitive reorders correctly once the tab is present. Waiting for
+ * the entry to land turns that refusal into the reorder it was meant to be; the
+ * budget is generous against a sub-millisecond local write and bounded so a
+ * strip that never commits cannot eat the reply budget.
+ */
+const TAB_OPEN_POLL_MS = 25
+const TAB_OPEN_SETTLE_MS = 1000
+
+/**
+ * The whole `tabs.fork` reply budget, measured from the cycle's first strip
+ * read — one knob for every wait leg, not a per-leg reservation.
+ *
+ * `tabs.fork` must answer inside the brain's `_FORK_REPLY_TIMEOUT = 60 s`
+ * (`src/css_mcp/cli_plugins/opencode/services.py`); 56 s leaves a 4 s margin for
+ * the reply path. Both wait legs derive their remaining time from the same
+ * `replyDeadline = cycleStartedAt + FORK_REPLY_BUDGET_MS` and spend it against
+ * `Date.now()`: pass 2's open-settle wait is `min(TAB_OPEN_SETTLE_MS, deadline −
+ * now)` and pass 3's close poll is `min(TAB_CLOSE_TIMEOUT_MS, deadline − now)`.
+ * The per-target poles (`TAB_OPEN_SETTLE_MS` = 1 s, `TAB_CLOSE_TIMEOUT_MS` =
+ * 3 s) cap one leg; the shared deadline caps their SUM, so a leg that overruns
+ * cannot starve the reply — once the deadline passes, each open-settle returns
+ * at once and each close is attempted once and reported with the existing
+ * `step: "close"` `failed`/`unclosed` entry instead of polled. Without the
+ * shared bound, N targets each owning an independent reservation spend up to
+ * `1000·N + 3000·N` ms: at N = 20 that is 80 s, past the 60 s reply timeout, so
+ * the brain would record `fork="unavailable"`/`forked=0` after this side had
+ * already stopped those families and closed some tabs, stranding the resumed
+ * work.
+ */
+const FORK_REPLY_BUDGET_MS = 56000
 
 /** @param {number} ms */
 const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * Wait, bounded, until `sessionID` is listed on the strip.
+ *
+ * The first read is taken before any wait, so a strip that already lists the
+ * tab — every synchronous fake, and a runtime where `open`'s add had already
+ * committed — costs no delay at all. A strip that cannot be read answers
+ * `false` at once and lets the move report the real reason.
+ *
+ * @param {object} tabs
+ * @param {string} sessionID
+ * @param {number} budgetMs
+ * @returns {Promise<boolean>}
+ */
+async function waitForTab(tabs, sessionID, budgetMs) {
+    let elapsed = 0
+    for (;;) {
+        try {
+            const list = tabs.list()
+            if (Array.isArray(list) && list.some((tab) => tabSessionID(tab) === sessionID)) return true
+        } catch {
+            return false
+        }
+        if (elapsed >= budgetMs) return false
+        await settle(TAB_OPEN_POLL_MS)
+        elapsed += TAB_OPEN_POLL_MS
+    }
+}
 
 /**
  * The reason the strip still lists a closed id, or `null` when it is gone.
@@ -507,29 +590,46 @@ function describeStrip(tabs, data) {
  * fallback could never run and was removed rather than left as dead code.
  *
  * Its resolution is not proof (a strip may queue the removal, or answer `false`
- * and keep the tab), so the strip is re-read and the close retried once after a
- * short settle; a refusal on an id the strip no longer lists is the goal state,
- * because the fork's `open` can re-root that entry before the close runs.
+ * and keep the tab), so the strip is the truth and it is polled: the close is
+ * re-read every `TAB_CLOSE_POLL_MS`, re-issued once at `TAB_CLOSE_RETRY_MS`, and
+ * the id is reported gone the moment a re-read no longer lists it — up to
+ * `TAB_CLOSE_TIMEOUT_MS`. A measured cycle closed the old tab just past the old
+ * 150 ms retry window, which reported a landed close as unclosed and made the
+ * brain continue a fork beside a still-open old tab. A refusal on an id the
+ * strip no longer lists is the goal state, because the fork's `open` can re-root
+ * that entry before the close runs.
  *
  * Returns the remaining reason the tab is still listed, or `null` when it is
  * provably gone, plus the mechanism that closed it for the caller's debug line.
  *
+ * `deadline` is the cycle's shared reply deadline (epoch ms, from
+ * :data:`FORK_REPLY_BUDGET_MS`): the per-tab pole is the smaller of
+ * `TAB_CLOSE_TIMEOUT_MS` and what is left of it, and a tab whose share is
+ * already gone is closed once and reported, never polled. `Infinity` (the
+ * `tabs.close` channel) keeps the plain per-tab pole.
+ *
  * @param {object} tabs
  * @param {string} sessionID
  * @param {(message: string) => void} debug
+ * @param {number} [deadline]
  * @returns {Promise<{ leftover: string | null, mechanism: "tabs.close" | null }>}
  */
-async function closeTab(tabs, sessionID, debug) {
+async function closeTab(tabs, sessionID, debug, deadline = Infinity) {
     /** @type {"tabs.close" | null} */
     let mechanism = null
+    let reason = `tab ${sessionID} is still listed after close`
 
-    /** @param {"tabs.close"} label */
-    const attempt = async (label) => {
+    /**
+     * One close call plus an immediate re-read. Answers true when the id is
+     * provably gone, and keeps the refusal-aware reason for the final report.
+     */
+    const attempt = async () => {
         let refused = false
         try {
             if ((await tabs.close(sessionID)) === false) refused = true
         } catch (error) {
-            return messageOf(error)
+            reason = messageOf(error)
+            return false
         }
         // `tabs.close` answers `false` when no tab matched, which is also what
         // it answers for an id the strip no longer lists — and the fork's
@@ -538,21 +638,51 @@ async function closeTab(tabs, sessionID, debug) {
         // state, not a failure.
         const leftover = closeLeftover(tabs, sessionID)
         if (leftover === null) {
-            mechanism = label
-            return null
+            mechanism = "tabs.close"
+            return true
         }
-        return refused ? `tabs.close refused ${sessionID}` : leftover
+        reason = refused ? `tabs.close refused ${sessionID}` : leftover
+        return false
     }
 
     debug(`tabs.close: ${sessionID} before=${stripIDs(tabs)}`)
-    let leftover = await attempt("tabs.close")
-    debug(`tabs.close: ${sessionID} after=${stripIDs(tabs)} (${leftover ?? "gone"})`)
-    if (leftover === null) return { leftover: null, mechanism }
-    debug(`tabs.fork: ${sessionID} not closed by tabs.close (${leftover}), retrying once`)
-    await settle(TAB_CLOSE_SETTLE_MS)
-    leftover = await attempt("tabs.close")
-    debug(`tabs.close: ${sessionID} after-retry=${stripIDs(tabs)} (${leftover ?? "gone"})`)
-    return { leftover, mechanism }
+    if (await attempt()) {
+        debug(`tabs.close: ${sessionID} after=${stripIDs(tabs)} (gone)`)
+        return { leftover: null, mechanism }
+    }
+    // The per-tab pole, cut short by the whole leg's shared deadline: past it
+    // the tab is closed once (above) and reported, never polled, so N targets
+    // cannot each spend `TAB_CLOSE_TIMEOUT_MS` and outgrow the reply budget.
+    const budget = Math.max(0, Math.min(TAB_CLOSE_TIMEOUT_MS, deadline - Date.now()))
+    if (budget === 0) {
+        debug(`tabs.close: ${sessionID} not polled — the shared close deadline has passed (${reason})`)
+        return { leftover: reason, mechanism }
+    }
+    debug(`tabs.close: ${sessionID} not closed yet (${reason}), polling up to ${budget}ms`)
+
+    let elapsed = 0
+    let retried = false
+    while (elapsed < budget) {
+        await settle(TAB_CLOSE_POLL_MS)
+        elapsed += TAB_CLOSE_POLL_MS
+        // A re-read is the proof, so the poll never trusts the close's answer:
+        // a strip that queues the removal reports the id until it lands.
+        if (closeLeftover(tabs, sessionID) === null) {
+            mechanism = "tabs.close"
+            debug(`tabs.close: ${sessionID} after=${stripIDs(tabs)} (gone after ${elapsed}ms)`)
+            return { leftover: null, mechanism }
+        }
+        if (!retried && elapsed >= TAB_CLOSE_RETRY_MS) {
+            retried = true
+            debug(`tabs.fork: ${sessionID} still open after ${elapsed}ms, retrying tabs.close once`)
+            if (await attempt()) {
+                debug(`tabs.close: ${sessionID} after=${stripIDs(tabs)} (gone after retry)`)
+                return { leftover: null, mechanism }
+            }
+        }
+    }
+    debug(`tabs.close: ${sessionID} after-poll=${stripIDs(tabs)} (${reason})`)
+    return { leftover: reason, mechanism }
 }
 
 /**
@@ -627,36 +757,70 @@ async function closeSessionTab(tabs, body, debug) {
  * `lineage` and never forked, moved or closed — forking it again would build a
  * second fork beside the one it already has.
  *
- * A swap is fork → open → move → verified close, in that order, per target.
- * The old tab's index is re-read for every target, immediately before its
- * fork, because a degraded move leaves the strip in a different order than an
- * earlier read would predict; no index means the tab left the strip, so there
- * is no fork. `tabs.open` appends the fork tab without focusing, and
- * `tabs.move(forkID, index)` re-splices it into the old tab's slot. A move
- * that is missing (`tabs.move unavailable`), refused (`false`) or throwing is
- * `degraded` — `{fromSessionID, toSessionID, step: "move", error}` — and the
- * close still runs: the fork tab stays at the end of the strip instead of the
- * old slot, but the swap is logical and the pair still counts in `moves` when
- * the close is verified. Never a second tab for the same fork.
+ * A swap is fork → open → move → focus the fork → stop the old session family
+ * → verified close, in that order, per target. The old tab's index is re-read
+ * for every target, immediately before its fork, because a degraded move leaves
+ * the strip in a different order than an earlier read would predict; no index
+ * means the tab left the strip, so there is no fork. `tabs.open` appends the
+ * fork tab without focusing, and `tabs.move(forkID, index)` re-splices it into
+ * the old tab's slot. The runtime commits the opened entry asynchronously (the
+ * persisted tab store writes to disk before it updates the reactive list), and
+ * the adapter's `move` refuses an id the strip does not list yet, so the move
+ * first waits up to `TAB_OPEN_SETTLE_MS` for the entry to appear — without that
+ * wait every just-opened fork was refused (measured: 5 refusals, 0 successes
+ * across two incidents). A move that is missing (`tabs.move unavailable`),
+ * refused (`false`) or throwing is `degraded` — `{fromSessionID, toSessionID,
+ * step: "move", error}` — and the close still runs: the fork tab stays at the
+ * end of the strip instead of the old slot, but the swap is logical and the
+ * pair still counts in `moves` when the close is verified. Never a second tab
+ * for the same fork.
+ *
+ * The fork is focused before its old family is stopped: the cursor is already
+ * on the surviving tab when the old session is aborted, and a refusal or throw
+ * is `degraded` (`step: "focus"`) without stopping the cycle.
+ *
+ * The stop leg aborts the source session and every descendant whose parent
+ * chain reaches it, sequentially and best-effort, from one hoisted
+ * `client.session.list()` snapshot; ids this cycle created are never aborted,
+ * and neither is a session whose tab the cycle deliberately keeps — a lineage
+ * source or a skipped subagent tab, nor any chain through either. A missing,
+ * throwing or unrecognized listing degrades every target to its source alone
+ * and is reported `degraded` (`step: "sessions"`), and an absent `session.abort`
+ * stops nothing and says so.
+ *
+ * An abort that is refused or throws is `degraded` too —
+ * `{sessionID, step: "abort", error}` for each refused id — so the old session
+ * is provably still running on the reply instead of only in the log. Without
+ * that entry a refused abort beside a failed close reads as a close-stage
+ * failure alone, and the old session keeps running while the brain classifies
+ * the pair by its close entry (row 3659). A degraded entry never stops the
+ * swap, so the close still runs and a landed close still counts in `moves`.
  *
  * The close is the same verified path as `tabs.close`: `close()` resolving is
  * not proof (a strip may queue the removal or answer `false` and keep the
- * tab), so the strip is re-read and the close retried once after a short
- * settle. `tabs.close` is the only close route — the TUI plugin's `client`
- * carries no `tui` namespace, so there is no command fallback (row 2739) — and
- * a refusal on an id the strip no longer lists is the goal state.
+ * tab), so the strip is polled every `TAB_CLOSE_POLL_MS` for up to
+ * `TAB_CLOSE_TIMEOUT_MS`, the close is re-issued once at `TAB_CLOSE_RETRY_MS`,
+ * and the id is gone the moment a re-read drops it. A measured cycle landed the
+ * close just past the old 150 ms retry window, so the poll is what keeps a
+ * landed close out of `step: "close"`. The whole cycle shares ONE reply
+ * deadline, `FORK_REPLY_BUDGET_MS` from the cycle's first strip read: a tab
+ * whose share is gone is closed once and reported through the existing `step:
+ * "close"` `failed`/`unclosed` entry instead of polled, so a strip whose closes
+ * never land cannot spend 3 s per tab and push the reply past the brain's
+ * `_FORK_REPLY_TIMEOUT` (row 3658). `tabs.close` is the only close route —
+ * the TUI plugin's `client` carries no `tui` namespace, so there is no command
+ * fallback (row 2739) — and a refusal on an id the strip no longer lists is the
+ * goal state.
  *
- * Focus happens once, after the loop and after the order pass, and always for
- * the tab the user was on before the incident: its fork when that tab was
+ * Focus happens once more, after the loop and after the order pass, and always
+ * for the tab the user was on before the incident: its fork when that tab was
  * swapped, and the tab itself when its fork was skipped, left as a lineage
  * source or never opened. Two sources name it — the strip's `active` flag, read
  * before the cycle, and the `tabs` publisher's remembered focus
  * (:func:`noteFocusedTab`), which is the one that survives a server restart
  * handing the strip back with no active tab. A candidate the strip no longer
  * holds defers to the other; only when neither resolves is the restore
- * `degraded`, with `step: "focus"` — as is a refused or throwing focus. No
- * other tab is focused — a per-tab focus would steal the cursor on every
- * iteration.
+ * `degraded`, with `step: "focus"` — as is a refused or throwing focus.
  *
  * Order is restored once, after the loop: `tabs.open` appends, so a fork only
  * reaches its old slot through `tabs.move`, and every move fallback leaves it
@@ -674,8 +838,9 @@ async function closeSessionTab(tabs, body, debug) {
  *  - `unclosed` — the same pair repeated for a close-stage failure only: the
  *    old tab is still open, so the brain must continue that one instead of the
  *    fork. A failed open is NOT `unclosed` — no fork tab exists to continue.
- *  - `degraded` — a step that fell back (move, focus) without stopping the
- *    swap.
+ *  - `degraded` — a step that fell back (move, focus, order) or a fact the
+ *    reply must carry without stopping the swap (a refused abort, an
+ *    unreadable session list), never a step that stopped a tab.
  *
  * One tab's failure never aborts the strip: the loop continues with the
  * remaining tabs. The reply always carries all six arrays — `moves`, `failed`,
@@ -685,6 +850,8 @@ async function closeSessionTab(tabs, body, debug) {
  * @param {object | null | undefined} tabs
  * @param {object | null | undefined} data
  * @param {(message: string) => void} debug
+ * @param {number} [replyBudgetMs] the whole cycle's shared reply budget in ms
+ *     (defaults to :data:`FORK_REPLY_BUDGET_MS`; tests shorten it)
  */
 /**
  * Put the strip back in its pre-cycle order, each old id substituted for its
@@ -764,7 +931,195 @@ async function restoreOrder(tabs, desiredOrder, degraded, debug) {
     if (moved > 0) debug(`tabs.fork: order restored, moved=${moved}`)
 }
 
-async function forkTabs(client, tabs, data, debug) {
+/**
+ * Add one degradation entry, once per cause: the pass-3 focus and the final
+ * restore can name the same refused focus, and two identical rows say nothing
+ * the first one does not.
+ *
+ * @param {Array<object>} degraded
+ * @param {{ step: string, error: string }} entry
+ */
+function pushDegraded(degraded, entry) {
+    if (degraded.some((existing) => existing.step === entry.step && existing.error === entry.error)) return
+    degraded.push(entry)
+}
+
+/**
+ * Focus one fork tab right after its `open`/`move`, before its old tab is
+ * stopped. A refusal or a throw is `degraded` (`step: "focus"`) and never stops
+ * the cycle: the old tab is still closed and the pair still counts in `moves`.
+ *
+ * @param {object} tabs
+ * @param {string} fromSessionID
+ * @param {string} toSessionID
+ * @param {Array<object>} degraded
+ * @param {(message: string) => void} debug
+ */
+async function focusForkTab(tabs, fromSessionID, toSessionID, degraded, debug) {
+    try {
+        if ((await tabs.focus(toSessionID)) === false) {
+            const reason = `tabs.focus refused ${toSessionID}`
+            debug(`tabs.fork: ${fromSessionID} → ${toSessionID} focus degraded: ${reason}`)
+            pushDegraded(degraded, { fromSessionID, toSessionID, step: "focus", error: reason })
+            return
+        }
+        debug(`tabs.fork: ${fromSessionID} → ${toSessionID} focus=ok`)
+    } catch (error) {
+        const reason = messageOf(error)
+        debug(`tabs.fork: ${fromSessionID} → ${toSessionID} focus degraded: ${reason}`)
+        pushDegraded(degraded, { fromSessionID, toSessionID, step: "focus", error: reason })
+    }
+}
+
+/** @param {unknown} session */
+function sessionIdOf(session) {
+    if (!isObject(session)) return ""
+    if (typeof session.id === "string" && session.id) return session.id
+    if (typeof session.sessionID === "string" && session.sessionID) return session.sessionID
+    return ""
+}
+
+/**
+ * The parent id a session reports, whichever field name the SDK answers with.
+ *
+ * Measured shapes disagree (`parentID` in the TUI state bus, `parent.id` in a
+ * nested listing), so every known spelling is read and an unknown shape answers
+ * `""` — a session whose parent cannot be read is never assumed to be a child.
+ *
+ * @param {unknown} session
+ */
+function parentOf(session) {
+    if (!isObject(session)) return ""
+    for (const key of ["parentID", "parentId", "parent_id"]) {
+        if (typeof session[key] === "string" && session[key]) return session[key]
+    }
+    if (isObject(session.parent)) {
+        if (typeof session.parent.id === "string" && session.parent.id) return session.parent.id
+        if (typeof session.parent.sessionID === "string" && session.parent.sessionID) return session.parent.sessionID
+    }
+    return ""
+}
+
+/**
+ * Every session the client lists, or `null` when the listing is unavailable.
+ *
+ * `session.list` is not guaranteed on the TUI-part client (it is not the call
+ * `tabs.fork` already proved), so a missing method, a throw, an `{error}`
+ * envelope or an unrecognized shape answers `null` instead of throwing: the
+ * stop leg then degrades to the source session only, and `forkTabs` reports
+ * that degradation on the reply's `degraded` list.
+ *
+ * @param {object} client
+ * @param {(message: string) => void} debug
+ * @returns {Promise<unknown[] | null>}
+ */
+async function readSessionList(client, debug) {
+    try {
+        if (typeof client?.session?.list !== "function") {
+            debug("tabs.fork: client.session.list is unavailable; stopping each source only")
+            return null
+        }
+        const listed = await call(() => client.session.list())
+        if (Array.isArray(listed)) return listed
+        if (isObject(listed) && Array.isArray(listed.data)) return listed.data
+        debug("tabs.fork: client.session.list answered an unrecognized shape; stopping each source only")
+        return null
+    } catch (error) {
+        debug(`tabs.fork: client.session.list failed (${messageOf(error)}); stopping each source only`)
+        return null
+    }
+}
+
+/**
+ * The source session plus every descendant whose parent chain reaches it.
+ *
+ * `protectedIds` is excluded up front, so neither one of those sessions nor a
+ * chain through one can ever be aborted: they are the ids this cycle created
+ * (never abort a fork), the lineage sources (their tab stays by design) and the
+ * skipped subagent tabs (left exactly where they are). Cutting the chain rather
+ * than only the node is deliberate — aborting a kept tab's children would gut
+ * the tab that survives. The source itself is always in the family and never a
+ * member of that set. A missing or unreadable listing answers the source alone,
+ * which is the conservative stop.
+ *
+ * @param {unknown[] | null} sessions
+ * @param {string} sourceID
+ * @param {Set<string>} protectedIds
+ * @returns {string[]}
+ */
+function sessionFamily(sessions, sourceID, protectedIds) {
+    const family = [sourceID]
+    if (!Array.isArray(sessions)) return family
+
+    /** @type {Map<string, string[]>} */
+    const children = new Map()
+    for (const session of sessions) {
+        const id = sessionIdOf(session)
+        if (!id || id === sourceID || protectedIds.has(id)) continue
+        const parent = parentOf(session)
+        if (!parent) continue
+        const bucket = children.get(parent)
+        if (bucket === undefined) children.set(parent, [id])
+        else bucket.push(id)
+    }
+
+    const seen = new Set([sourceID])
+    const queue = [sourceID]
+    while (queue.length > 0) {
+        const parent = queue.shift()
+        for (const child of children.get(parent) ?? []) {
+            if (seen.has(child)) continue
+            seen.add(child)
+            family.push(child)
+            queue.push(child)
+        }
+    }
+    return family
+}
+
+/**
+ * Stop one old session family, sequentially and best-effort.
+ *
+ * The source is aborted first, then each descendant; one refusal never stops
+ * the rest, and no throw escapes into the fork cycle. An absent `abort` method
+ * degrades to zero stopped sessions with a debug line rather than throwing —
+ * the one way this leg could silently become a no-op, so it says so.
+ *
+ * A refused or throwing abort is returned, not only logged: the caller turns
+ * each one into a `degraded` entry, so an old session that is still running
+ * reaches the brain's reply instead of dying in a debug line (row 3659).
+ *
+ * @param {object} client
+ * @param {string} sourceID
+ * @param {string[]} family
+ * @param {(message: string) => void} debug
+ * @returns {Promise<{ stopped: number, refused: Array<{ sessionID: string, error: string }> }>}
+ *     how many aborts were accepted, and every id whose abort was refused
+ */
+async function stopSessionFamily(client, sourceID, family, debug) {
+    if (typeof client?.session?.abort !== "function") {
+        debug("tabs.fork: client.session.abort is unavailable; the old session family is left running")
+        debug(`tabs.fork: stopped 0 session(s) under ${sourceID}`)
+        return { stopped: 0, refused: [] }
+    }
+    let stopped = 0
+    /** @type {Array<{ sessionID: string, error: string }>} */
+    const refused = []
+    for (const sessionID of family) {
+        try {
+            const result = await call(() => client.session.abort({ sessionID }))
+            if (result === false) throw new Error(`session.abort refused ${sessionID}`)
+            stopped += 1
+        } catch (error) {
+            refused.push({ sessionID, error: messageOf(error) })
+            debug(`tabs.fork: abort of ${sessionID} under ${sourceID} failed: ${messageOf(error)}`)
+        }
+    }
+    debug(`tabs.fork: stopped ${stopped} session(s) under ${sourceID}`)
+    return { stopped, refused }
+}
+
+async function forkTabs(client, tabs, data, debug, replyBudgetMs = FORK_REPLY_BUDGET_MS) {
     let list
     try {
         if (typeof tabs?.enabled !== "function" || !tabs.enabled()) {
@@ -780,6 +1135,13 @@ async function forkTabs(client, tabs, data, debug) {
         debug("tabs.fork: the tab strip returned no list")
         return failure("tabs_disabled")
     }
+    // The cycle clock every wait leg's budget is measured from: the first strip
+    // read above is already spent, so the fork/open legs are inside the reply
+    // budget. One deadline serves pass 2's open-settle and pass 3's close poll,
+    // so N targets can never each own a full reservation and outgrow the
+    // brain's reply timeout.
+    const cycleStartedAt = Date.now()
+    const replyDeadline = cycleStartedAt + replyBudgetMs
     // The strip and the session facts the manager's root lookup reads: a close
     // that names an id the strip stores under another root is visible here.
     debug(`tabs.fork: ${describeStrip(tabs, data)}`)
@@ -924,6 +1286,15 @@ async function forkTabs(client, tabs, data, debug) {
             debug(`tabs.fork: ${fromSessionID} → ${toSessionID} move degraded: tabs.move unavailable`)
             degraded.push({ fromSessionID, toSessionID, step: "move", error: "tabs.move unavailable" })
         } else {
+            // `tabs.open` commits the fork tab asynchronously (persisted store),
+            // and the adapter's `move` refuses an id the strip does not list
+            // yet. Wait for the entry to land before moving it into the slot;
+            // the wait is capped by the per-target pole AND by what is left of
+            // the cycle's shared reply budget, so N targets cannot each spend
+            // `TAB_OPEN_SETTLE_MS`. A strip that never commits falls through to
+            // the refused path.
+            const settleBudget = Math.max(0, Math.min(TAB_OPEN_SETTLE_MS, replyDeadline - Date.now()))
+            await waitForTab(tabs, toSessionID, settleBudget)
             try {
                 if ((await tabs.move(toSessionID, index)) === false) {
                     moveState = "degraded"
@@ -944,14 +1315,64 @@ async function forkTabs(client, tabs, data, debug) {
         opened.push({ fromSessionID, toSessionID, moveState })
     }
 
-    // Pass 3 — the verified close, one old tab at a time in the SAME order the
-    // targets were listed: `moves` is assembled here and only here, so the
-    // pairs reach `restoreOrder` in pre-cycle order. In fork-completion order
-    // they would permute the strip it is asked to rebuild (row 3431).
-    // `closeTab` re-reads, retries once, and falls back to the TUI's own close
-    // command before calling the tab unclosed.
+    // Every id whose session this cycle must leave running, so the stop leg
+    // below can never abort one — nor a chain through one. Three sources:
+    //  - every id this cycle created, including a fork whose `open` failed and
+    //    therefore has no tab;
+    //  - every lineage source: its fork tab is already on the strip, its own
+    //    tab stays by design;
+    //  - every skipped subagent tab, left exactly where it is.
+    // The target itself is never stopped through this set: it is not created by
+    // the cycle, and a lineage source or a subagent is not a target at all.
+    const protectedIds = new Set()
+    for (const fork of forked.values()) {
+        if ("toSessionID" in fork && fork.toSessionID) protectedIds.add(fork.toSessionID)
+    }
+    for (const sessionID of skipped) protectedIds.add(sessionID)
+    for (const sessionID of lineage) protectedIds.add(sessionID)
+
+    // One listing read, hoisted before the loop: each target's family is
+    // resolved from the same snapshot, so the strip cannot change under a
+    // target between two reads. `null` (missing/throwing/unrecognized) degrades
+    // every target to its source alone — and says so on the reply, because a
+    // debug line alone leaves the old children running with no trace the brain
+    // can see (row 3660).
+    const sessions = opened.length > 0 ? await readSessionList(client, debug) : null
+    if (sessions === null && opened.length > 0) {
+        pushDegraded(degraded, {
+            step: "sessions",
+            error: "client.session.list is unavailable; each target's family degrades to its source alone",
+        })
+    }
+
+    // The close leg shares the same reply deadline pass 2's open-settle already
+    // spent against: what is left of `replyDeadline` is what the serial verified
+    // closes get, so the two legs cannot each own a reservation.
+
+    // Pass 3 — focus, stop, then the verified close, one old tab at a time in
+    // the SAME order the targets were listed: `moves` is assembled here and only
+    // here, so the pairs reach `restoreOrder` in pre-cycle order. In
+    // fork-completion order they would permute the strip it is asked to rebuild
+    // (row 3431). The fork is focused before its old family is stopped, so the
+    // cursor never sits on a session this step aborts; `closeTab` then polls the
+    // strip for up to `TAB_CLOSE_TIMEOUT_MS`, cut short by `replyDeadline` so N
+    // targets cannot outgrow the brain's reply budget (row 3658).
     for (const { fromSessionID, toSessionID, moveState } of opened) {
-        const closed = await closeTab(tabs, fromSessionID, debug)
+        await focusForkTab(tabs, fromSessionID, toSessionID, degraded, debug)
+        const stop = await stopSessionFamily(
+            client,
+            fromSessionID,
+            sessionFamily(sessions, fromSessionID, protectedIds),
+            debug,
+        )
+        // A refused abort leaves the old session running, so it reaches the
+        // reply beside a close-stage failure instead of dying in a debug line
+        // (row 3659). Degraded never stops the swap: the close below still runs.
+        for (const refusal of stop.refused) {
+            pushDegraded(degraded, { sessionID: refusal.sessionID, step: "abort", error: refusal.error })
+        }
+
+        const closed = await closeTab(tabs, fromSessionID, debug, replyDeadline)
         if (closed.leftover) {
             debug(`tabs.fork: ${fromSessionID} → ${toSessionID} still open: ${closed.leftover}`)
             failed.push({ fromSessionID, toSessionID, step: "close", error: closed.leftover })
@@ -1010,7 +1431,7 @@ async function forkTabs(client, tabs, data, debug) {
             const missing = focusCandidates[0]
             const reason = `${missing.to} is not on the strip`
             debug(`tabs.fork: focus of ${missing.to} degraded: ${reason}`)
-            degraded.push({ fromSessionID: missing.from, toSessionID: missing.to, step: "focus", error: reason })
+            pushDegraded(degraded, { fromSessionID: missing.from, toSessionID: missing.to, step: "focus", error: reason })
         }
     }
     if (focus !== null) {
@@ -1018,14 +1439,14 @@ async function forkTabs(client, tabs, data, debug) {
             if ((await tabs.focus(focus.to)) === false) {
                 const reason = `tabs.focus refused ${focus.to}`
                 debug(`tabs.fork: focus of ${focus.to} degraded: ${reason}`)
-                degraded.push({ fromSessionID: focus.from, toSessionID: focus.to, step: "focus", error: reason })
+                pushDegraded(degraded, { fromSessionID: focus.from, toSessionID: focus.to, step: "focus", error: reason })
             } else {
                 debug(`tabs.fork: focused ${focus.to} (restored tab for ${focus.from})`)
             }
         } catch (error) {
             const reason = messageOf(error)
             debug(`tabs.fork: focus of ${focus.to} degraded: ${reason}`)
-            degraded.push({ fromSessionID: focus.from, toSessionID: focus.to, step: "focus", error: reason })
+            pushDegraded(degraded, { fromSessionID: focus.from, toSessionID: focus.to, step: "focus", error: reason })
         }
     }
 
@@ -1096,10 +1517,21 @@ const handlerFor = (implementation) => async (body, reply) => {
  * channels answer `tabs_disabled` instead of throwing — a missing strip is a
  * state the brain is told about, never a crash in the TUI.
  *
- * @param {{ client?: object, tabs?: object, data?: object, log?: { debug?: (message: string) => void } }} [input]
+ * `replyBudgetMs` overrides the whole `tabs.fork` reply budget
+ * (:data:`FORK_REPLY_BUDGET_MS`) that both wait legs share; it exists so a test
+ * can prove the aggregate bound without waiting 56 s, matching the publisher's
+ * `intervalMs` seam.
+ *
+ * @param {{
+ *   client?: object,
+ *   tabs?: object,
+ *   data?: object,
+ *   log?: { debug?: (message: string) => void },
+ *   replyBudgetMs?: number,
+ * }} [input]
  * @returns {Record<string, (body: object, reply: (id: string, ok: boolean, payload?: object) => void) => Promise<void>>}
  */
-export function createTuiControlHandlers({ client, tabs, data, log } = {}) {
+export function createTuiControlHandlers({ client, tabs, data, log, replyBudgetMs } = {}) {
     const debug = (message) => {
         try {
             log?.debug?.(`[tui-control] ${message}`)
@@ -1113,13 +1545,13 @@ export function createTuiControlHandlers({ client, tabs, data, log } = {}) {
         "session.fork": handlerFor((body) => forkSession(client, body)),
         "session.prompt": handlerFor((body) => promptSession(client, body)),
         "tabs.close": handlerFor((body) => closeSessionTab(tabs, body, debug)),
-        "tabs.fork": handlerFor(() => forkTabs(client, tabs, data, debug)),
+        "tabs.fork": handlerFor(() => forkTabs(client, tabs, data, debug, replyBudgetMs)),
     }
 }
 
 /**
  * Register the TUI control consumers on their onPush channels.
- * @param {{ client?: object, tabs?: object, data?: object, log?: { debug?: (message: string) => void } }} [input]
+ * @param {{ client?: object, tabs?: object, data?: object, log?: { debug?: (message: string) => void }, replyBudgetMs?: number }} [input]
  * @returns {ReturnType<typeof createTuiControlHandlers>}
  */
 export function registerTuiControl(input = {}) {

@@ -369,7 +369,7 @@ test("credential.remove: a rejected remove is call_failed and scrubs the stored 
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
 })
 
-test("credential.install: creates then activates, using the environment key and ignoring a wire key", async (t) => {
+test("credential.install: creates then activates with the key supplied in the request body", async (t) => {
     setEnv(t, KEY, "env-secret-value")
     const { handlers, calls, lines } = build({ createResult: { data: { id: "cred_2" } } })
 
@@ -377,8 +377,7 @@ test("credential.install: creates then activates, using the environment key and 
         id: "i1",
         label: KEY,
         integrationID: "opencode",
-        key: "wire-secret",
-        value: { type: "key", key: "wire-secret" },
+        value: "wire-secret",
     })
     assert.deepEqual(reply, {
         id: "i1",
@@ -389,10 +388,28 @@ test("credential.install: creates then activates, using the environment key and 
     assert.deepEqual(calls[1].input, {
         integrationID: "opencode",
         label: KEY,
-        value: { type: "key", key: "env-secret-value" },
+        value: { type: "key", key: "wire-secret" },
     })
     assert.deepEqual(calls[2].input, { credentialID: "cred_2" })
     assertClean(reply, lines, ["env-secret-value", "wire-secret", "stored-secret-value"])
+})
+
+test("credential.install: falls back to the environment key when the request supplies none", async (t) => {
+    setEnv(t, KEY, "env-secret-value")
+    const { handlers, calls, lines } = build({ createResult: { data: { id: "cred_2b" } } })
+
+    const reply = await run(handlers, "credential.install", { id: "i1b", label: KEY, integrationID: "opencode" })
+    assert.deepEqual(reply, {
+        id: "i1b",
+        ok: true,
+        payload: { credential: { id: "cred_2b", label: KEY } },
+    })
+    assert.deepEqual(calls[1].input, {
+        integrationID: "opencode",
+        label: KEY,
+        value: { type: "key", key: "env-secret-value" },
+    })
+    assertClean(reply, lines, ["env-secret-value", "stored-secret-value"])
 })
 
 test("credential.install: an existing label/integration is activated, never duplicated", async (t) => {

@@ -21,18 +21,24 @@
  *    context's own client/strip/state bus/logger, then publishes; a throwing
  *    boot step still leaves a working publisher;
  *  - `tabs.fork` swaps every open tab onto a fork — fork → open → move into the
- *    old tab's re-read index → verified close, per tab — ignores draft tabs,
+ *    old tab's re-read index → focus the fork → stop the old session family
+ *    (source + descendants, never a cycle-created id, a lineage source or a
+ *    skipped subagent tab) → verified close, per
+ *    tab — ignores draft tabs,
  *    skips a subagent child without forking or closing it, leaves the old tab
  *    open on a failed fork and continues, treats a step that throws or answers
  *    `false` as that step's failure, degrades a refused or unavailable move
- *    without stopping the swap, verifies each close by re-reading the strip
- *    (one retry, then the TUI's own close command — skipped when the old tab
- *    cannot be focused), reports a tab it could not prove closed under
+ *    without stopping the swap, verifies each close by polling the strip
+ *    (100 ms re-reads for up to 3 s, one re-issue at ~1 s), reports a tab it
+ *    could not prove closed under
  *    `failed`/`unclosed`, leaves a lineage source alone, restores the strip's
  *    pre-cycle order after the loop and focuses the tab the user was on before
  *    the incident — its fork when it was swapped, the tab itself when its fork
  *    was skipped or failed, and a remembered focus when the strip comes back
- *    with no active tab (a refused focus is degraded) — answers
+ *    with no active tab (a refused focus is degraded) — bounds the whole close
+ *    leg by one shared deadline so many never-landing closes cannot outgrow the
+ *    reply budget (every unclosed target still reported), reports a refused
+ *    abort and an unreadable session list on `degraded`, answers
  *    `tabs_disabled` for a strip that is off or unreadable, and always replies
  *    with all six arrays — `{moves, failed, skipped, lineage, degraded,
  *    unclosed}`.
@@ -153,7 +159,10 @@ test("createTabsPusher remembers the focused tab for the post-incident restore",
     assert.deepEqual(reply.payload.degraded, [])
     assert.deepEqual(
         calls.filter((call) => call.method === "focus"),
-        [{ method: "focus", sessionID: "ses_one_fork" }],
+        [
+            { method: "focus", sessionID: "ses_one_fork" },
+            { method: "focus", sessionID: "ses_one_fork" },
+        ],
         "the publisher's tick is what seeds the restore",
     )
     resetFocusedTab()
@@ -376,6 +385,19 @@ function tabSessionIDOf(tab) {
  * `move(sessionID, index)` mirrors the runtime adapter: an id the strip does
  * not list answers `false`; otherwise the tab is removed and spliced back at
  * the clamped index, answering `true`. It never focuses.
+ *
+ * `closeDelay` models a strip that queues the removal: `close` resolves at once
+ * and the entry leaves the strip that many milliseconds later, which is the
+ * measured shape the fork's bounded close poll exists for.
+ *
+ * `openDelay` models the runtime's persisted tab store: `open` resolves at once
+ * and the entry lands in `list()` that many milliseconds later, so a move issued
+ * in between is refused for an id the strip does not list yet — the measured
+ * shape the fork's bounded open-settle wait exists for.
+ *
+ * `openLands: false` models a strip whose opened tab never appears at all:
+ * `open` resolves but the entry never reaches `list()`, so every open-settle
+ * wait runs to its budget — the aggregate a shared reply deadline must bound.
  */
 function fakeStrip(
     calls,
@@ -388,6 +410,9 @@ function fakeStrip(
         ignoreClose = false,
         vanishOnClose = false,
         unreadableAfter,
+        closeDelay = 0,
+        openDelay = 0,
+        openLands = true,
     } = {},
 ) {
     const listed = Array.isArray(tabs) ? [...tabs] : null
@@ -406,10 +431,33 @@ function fakeStrip(
         if (refuses(method, sessionID)) return false
         if (!listed) return undefined
         if (method === "open") {
+            // `openLands: false` models a strip whose opened tab never appears:
+            // every open-settle wait runs to its budget, which is the aggregate
+            // a shared reply deadline must bound.
+            if (!openLands) return undefined
+            // The runtime commits an opened tab only after an awaited disk
+            // write, so `list()` lags `open()` by at least one tick. `openDelay`
+            // models that: the entry lands on a later timer, and a move issued
+            // in between is refused for an id the strip does not list yet.
+            if (openDelay > 0) {
+                setTimeout(() => {
+                    listed.push({ sessionID })
+                }, openDelay)
+                return undefined
+            }
             listed.push({ sessionID })
             return undefined
         }
         if (method === "close") {
+            // A queued removal: the close resolves now and the entry leaves the
+            // strip later, exactly as the measured TUI does.
+            if (closeDelay > 0) {
+                setTimeout(() => {
+                    const index = indexOf(sessionID)
+                    if (index >= 0) listed.splice(index, 1)
+                }, closeDelay)
+                return undefined
+            }
             // The live swap state: the fork's `open` re-roots the strip entry,
             // so the close matches nothing and answers `false` while the id is
             // already gone. That refusal is the goal state, not a failure.
@@ -480,23 +528,55 @@ function deferred() {
  * then waits for that gate, so the test decides the order the forks settle in.
  * `settled` collects each id as its fork resolves — the evidence a test needs to
  * prove the stagger it set up actually happened.
+ *
+ * `sessions` is what `session.list()` answers (as `{data: [...]}`, the measured
+ * envelope); `abortFailFor` makes `abort` throw for those ids; `listResult`
+ * overrides the listing answer (`"throw"` or a literal) so the degrade paths are
+ * drivable; `without` omits a session method entirely, for a client that never
+ * proved `list`/`abort` exists.
  */
-function forkClient(calls, { forks = {}, failFor = [], missing = false, gates = {}, settled } = {}) {
-    return {
-        session: missing
-            ? {}
-            : {
-                  async fork({ sessionID }) {
-                      calls.push({ method: "fork", sessionID })
-                      const gate = gates[sessionID]
-                      if (gate) await gate.promise
-                      settled?.push(sessionID)
-                      if (failFor.includes(sessionID)) throw new Error(`fork refused ${sessionID}`)
-                      const toSessionID = forks[sessionID]
-                      return toSessionID === undefined ? {} : { id: toSessionID }
-                  },
-              },
+function forkClient(
+    calls,
+    {
+        forks = {},
+        failFor = [],
+        missing = false,
+        gates = {},
+        settled,
+        sessions = [],
+        abortFailFor = [],
+        listResult,
+        without = [],
+    } = {},
+) {
+    if (missing) return { session: {} }
+    const session = {
+        async fork({ sessionID }) {
+            calls.push({ method: "fork", sessionID })
+            const gate = gates[sessionID]
+            if (gate) await gate.promise
+            settled?.push(sessionID)
+            if (failFor.includes(sessionID)) throw new Error(`fork refused ${sessionID}`)
+            const toSessionID = forks[sessionID]
+            return toSessionID === undefined ? {} : { id: toSessionID }
+        },
     }
+    if (!without.includes("list")) {
+        session.list = async () => {
+            calls.push({ method: "list" })
+            if (listResult === "throw") throw new Error("session.list refused")
+            if (listResult !== undefined) return listResult
+            return { data: sessions }
+        }
+    }
+    if (!without.includes("abort")) {
+        session.abort = async ({ sessionID }) => {
+            calls.push({ method: "abort", sessionID })
+            if (abortFailFor.includes(sessionID)) throw new Error(`abort refused ${sessionID}`)
+            return true
+        }
+    }
+    return { session }
 }
 
 /** A state bus whose `session.get` answers from a literal table. */
@@ -549,7 +629,7 @@ test("tabs.fork swaps each tab onto its fork and focuses the pre-cycle active fo
     })
     assert.deepEqual(calls, [
         // Pass 1 issues both forks before pass 2 opens anything, and pass 3
-        // closes both old tabs only after every open/move is through.
+        // works both old tabs only after every open/move is through.
         { method: "fork", sessionID: "ses_one" },
         { method: "fork", sessionID: "ses_two" },
         { method: "open", sessionID: "ses_one_fork" },
@@ -558,7 +638,14 @@ test("tabs.fork swaps each tab onto its fork and focuses the pre-cycle active fo
         // Re-read against the mid-swap strip: `ses_two` now sits at 2, so its
         // fork takes that slot and the old tab leaves it in pass 3.
         { method: "move", sessionID: "ses_two_fork", index: 2 },
+        // Pass 3, per target: focus the fork, stop the old session family, then
+        // close the old tab — the listing is read once for the whole pass.
+        { method: "list" },
+        { method: "focus", sessionID: "ses_one_fork" },
+        { method: "abort", sessionID: "ses_one" },
         { method: "close", sessionID: "ses_one" },
+        { method: "focus", sessionID: "ses_two_fork" },
+        { method: "abort", sessionID: "ses_two" },
         { method: "close", sessionID: "ses_two" },
         { method: "focus", sessionID: "ses_one_fork" },
     ])
@@ -909,8 +996,14 @@ test("tabs.fork degrades a refused focus of the pre-cycle active fork and keeps 
     assert.deepEqual(reply.payload.unclosed, [])
     assert.deepEqual(
         calls.filter((call) => call.method === "focus"),
-        [{ method: "focus", sessionID: "ses_one_fork" }],
-        "exactly one focus runs — after the loop, on the fork of the pre-cycle active tab",
+        [
+            // Pass 3 focuses the fork before stopping its old family; the
+            // post-loop restore then focuses the same tab again. Both are
+            // refused, and the identical cause is reported once.
+            { method: "focus", sessionID: "ses_one_fork" },
+            { method: "focus", sessionID: "ses_one_fork" },
+        ],
+        "the fork is focused by the swap and again by the restore",
     )
     assert.equal(calls.at(-1).method, "focus", "the post-loop focus is the last call of the cycle")
 })
@@ -962,6 +1055,45 @@ test("tabs.fork re-reads the old tab's index per target after a degraded move", 
         strip.list().map((tab) => tab.sessionID),
         ["ses_one_fork", "ses_two_fork"],
         "the pre-cycle order is restored even though the first target's move was refused (row 3431)",
+    )
+})
+
+test("tabs.fork waits for an asynchronously-committed fork tab before moving it", async () => {
+    const calls = []
+    const strip = fakeStrip(calls, {
+        tabs: [
+            { sessionID: "ses_one", active: true },
+            { sessionID: "ses_two", active: false },
+        ],
+        // The runtime commits an opened tab only after an awaited disk write, so
+        // `list()` lags `open()`; an immediate move would be refused for an id
+        // the strip does not list yet (the measured 5-refusals/0-successes
+        // shape). The bounded wait must let both slot moves land.
+        openDelay: 50,
+    })
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork", ses_two: "ses_two_fork" } }),
+        tabs: strip,
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf22" })
+    assert.deepEqual(reply.payload.moves, [
+        { fromSessionID: "ses_one", toSessionID: "ses_one_fork" },
+        { fromSessionID: "ses_two", toSessionID: "ses_two_fork" },
+    ])
+    assert.deepEqual(
+        reply.payload.degraded,
+        [],
+        "both slot moves land once the async commit is waited out — no degraded move entry",
+    )
+    assert.deepEqual(reply.payload.failed, [])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.deepEqual(
+        strip.list().map((tab) => tab.sessionID),
+        ["ses_one_fork", "ses_two_fork"],
+        "the pre-cycle order is restored by the pass-2 moves, not only by the order pass",
     )
 })
 
@@ -1022,8 +1154,11 @@ test("tabs.fork focuses a skipped tab the user was on, never stranding the curso
     assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_parent", toSessionID: "ses_parent_fork" }])
     assert.deepEqual(
         calls.filter((call) => call.method === "focus"),
-        [{ method: "focus", sessionID: "ses_child" }],
-        "the skipped tab is focused by its own id, because it is still what the user was looking at (row 3432)",
+        [
+            { method: "focus", sessionID: "ses_parent_fork" },
+            { method: "focus", sessionID: "ses_child" },
+        ],
+        "the swapped fork is focused by the swap; the skipped tab the user was on is focused by its own id last (row 3432)",
     )
     assert.equal(calls.at(-1).method, "focus", "the focus restore is the last call of the cycle")
 })
@@ -1053,7 +1188,13 @@ test("tabs.fork restores the remembered focus when the strip comes back with no 
     )
     assert.deepEqual(
         calls.filter((call) => call.method === "focus"),
-        [{ method: "focus", sessionID: "ses_one_fork" }],
+        [
+            // Both swapped forks are focused by the pass, then the remembered
+            // tab's fork gets the cursor last.
+            { method: "focus", sessionID: "ses_one_fork" },
+            { method: "focus", sessionID: "ses_two_fork" },
+            { method: "focus", sessionID: "ses_one_fork" },
+        ],
         "the remembered tab's fork gets the cursor",
     )
     resetFocusedTab()
@@ -1082,6 +1223,9 @@ test("tabs.fork retries a close the strip did not apply and then reports the tab
         { method: "fork", sessionID: "ses_one" },
         { method: "open", sessionID: "ses_one_fork" },
         { method: "move", sessionID: "ses_one_fork", index: 0 },
+        { method: "list" },
+        { method: "focus", sessionID: "ses_one_fork" },
+        { method: "abort", sessionID: "ses_one" },
         { method: "close", sessionID: "ses_one" },
         { method: "close", sessionID: "ses_one" },
         { method: "focus", sessionID: "ses_one_fork" },
@@ -1191,8 +1335,400 @@ test("tabs.fork answers tabs_disabled when the strip is off, unreadable or absen
     }
 })
 
-// ── tabs.close: the single-tab close command ─────────────────────────
+test("tabs.fork stops the source and every descendant, never a fork it created", async () => {
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: { ses_one: "ses_one_fork", ses_two: "ses_two_fork" },
+            sessions: [
+                { id: "ses_one" },
+                { id: "ses_one_child", parentID: "ses_one" },
+                // The nested spelling: the listing is not guaranteed to use
+                // `parentID` for every entry, so both shapes must resolve.
+                { id: "ses_one_grandchild", parent: { id: "ses_one_child" } },
+                // A fork this cycle creates must never enter the family.
+                { id: "ses_one_fork" },
+                { id: "ses_two" },
+                { id: "ses_other", parentID: "ses_unrelated" },
+            ],
+        }),
+        tabs: fakeStrip(calls, {
+            tabs: [
+                { sessionID: "ses_one", active: true },
+                { sessionID: "ses_two", active: false },
+            ],
+        }),
+        data: sessionState({}),
+        log: silentLog,
+    })
 
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf27" })
+    assert.deepEqual(reply.payload.moves, [
+        { fromSessionID: "ses_one", toSessionID: "ses_one_fork" },
+        { fromSessionID: "ses_two", toSessionID: "ses_two_fork" },
+    ])
+    assert.equal(
+        calls.filter((call) => call.method === "list").length,
+        1,
+        "one listing read is hoisted for the whole pass",
+    )
+    assert.deepEqual(
+        calls.filter((call) => call.method === "abort").map((call) => call.sessionID),
+        ["ses_one", "ses_one_child", "ses_one_grandchild", "ses_two"],
+        "the source and each descendant are aborted parent-first, and no unrelated session is touched",
+    )
+    for (const forkID of ["ses_one_fork", "ses_two_fork"]) {
+        assert.ok(
+            !calls.some((call) => call.method === "abort" && call.sessionID === forkID),
+            `${forkID} was created by this cycle and is never aborted`,
+        )
+    }
+})
+
+test("tabs.fork never aborts a lineage source or a skipped subagent inside a family", async () => {
+    const calls = []
+    const logs = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: { ses_one: "ses_one_fork", ses_a: "ses_a_fork" },
+            sessions: [
+                { id: "ses_one" },
+                // Both spared ids sit INSIDE ses_one's descendant chain, and
+                // each has a child of its own: aborting that child would gut
+                // the tab the cycle keeps, so the chain is cut, not just the
+                // node.
+                { id: "ses_b", parentID: "ses_one" },
+                { id: "ses_b_child", parentID: "ses_b" },
+                { id: "ses_child", parentID: "ses_one" },
+                { id: "ses_child_child", parentID: "ses_child" },
+                // An unprotected descendant of the same source is still stopped.
+                { id: "ses_one_child", parentID: "ses_one" },
+            ],
+        }),
+        tabs: fakeStrip(calls, {
+            tabs: [
+                { sessionID: "ses_one", active: true },
+                { sessionID: "ses_b", active: false },
+                { sessionID: "ses_a", active: false },
+                { sessionID: "ses_child", active: false },
+            ],
+        }),
+        data: sessionState({
+            // ses_a's tab is a fork of ses_b, so ses_b is a lineage source.
+            ses_a: { id: "ses_a", fork: { sessionID: "ses_b" } },
+            // A bare parentID with no fork marker: ses_child is a subagent tab.
+            ses_child: { id: "ses_child", parentID: "ses_one" },
+        }),
+        log: { debug: (message) => logs.push(message) },
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf33" })
+    assert.deepEqual(reply.payload.lineage, ["ses_b"], "the lineage source's tab is left alone")
+    assert.deepEqual(reply.payload.skipped, ["ses_child"], "the subagent tab stays where it is")
+    assert.deepEqual(
+        reply.payload.moves.map((move) => move.fromSessionID),
+        ["ses_one", "ses_a"],
+        "only the two unguarded tabs are swapped",
+    )
+    const aborted = calls.filter((call) => call.method === "abort").map((call) => call.sessionID)
+    assert.deepEqual(
+        aborted,
+        ["ses_one", "ses_one_child", "ses_a"],
+        "the source and its unprotected descendant are still stopped, in strip order",
+    )
+    for (const kept of ["ses_b", "ses_b_child", "ses_child", "ses_child_child"]) {
+        assert.ok(
+            !aborted.includes(kept),
+            `${kept} belongs to a tab this cycle keeps by design and is never aborted`,
+        )
+    }
+    const stopLines = logs.filter((line) => line.includes(" session(s) under "))
+    assert.equal(stopLines.length, 2, "exactly one stop summary per swapped target")
+    assert.ok(
+        stopLines.some((line) => line.endsWith("stopped 2 session(s) under ses_one")),
+        "the source's summary counts the unprotected family only",
+    )
+    assert.ok(
+        stopLines.some((line) => line.endsWith("stopped 1 session(s) under ses_a")),
+        "the fork leaf's summary is its own",
+    )
+})
+
+test("tabs.fork focuses the fork before stopping its family and closing its tab", async () => {
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: { ses_one: "ses_one_fork" },
+            sessions: [{ id: "ses_one_child", parentID: "ses_one" }],
+        }),
+        tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }] }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    await invoke(handlers, "tabs.fork", { id: "tf28" })
+    const order = calls
+        .filter((call) => ["focus", "abort", "close"].includes(call.method))
+        .map((call) => call.method)
+    const first = (method) => order.indexOf(method)
+    assert.ok(first("focus") >= 0, "the fork is focused")
+    assert.ok(first("abort") > first("focus"), "the old family is stopped only after the fork has the cursor")
+    assert.ok(first("close") > first("abort"), "the old tab closes after its session family is stopped")
+    assert.deepEqual(
+        calls.filter((call) => call.method === "abort").map((call) => call.sessionID),
+        ["ses_one", "ses_one_child"],
+        "the whole family is stopped between the focus and the close",
+    )
+})
+
+test("tabs.fork keeps a pair moved when the close lands 700 ms after the call", async () => {
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork" } }),
+        // The measured shape: the close resolves at once, the strip drops the
+        // entry a few hundred milliseconds later — past the old 150 ms retry.
+        tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }], closeDelay: 700 }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const started = Date.now()
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf29" })
+    const elapsed = Date.now() - started
+    assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_one", toSessionID: "ses_one_fork" }])
+    assert.deepEqual(reply.payload.failed, [])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.ok(elapsed >= 700, `the poll waited for the queued close (${elapsed}ms)`)
+    assert.equal(
+        calls.filter((call) => call.method === "close").length,
+        1,
+        "the poll proves the close before the 1000 ms retry, so no second close is needed",
+    )
+})
+
+test("tabs.fork closes the old tab even when the abort is refused", async () => {
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork" }, abortFailFor: ["ses_one"] }),
+        tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }] }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf30" })
+    assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_one", toSessionID: "ses_one_fork" }])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.ok(
+        calls.some((call) => call.method === "abort" && call.sessionID === "ses_one"),
+        "the stop leg was attempted",
+    )
+    assert.ok(
+        calls.some((call) => call.method === "close" && call.sessionID === "ses_one"),
+        "a refused abort never skips the close",
+    )
+})
+
+test("tabs.fork still swaps when the client has no session list or abort", async () => {
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork" }, without: ["list", "abort"] }),
+        tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }] }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf31" })
+    assert.equal(reply.ok, true, "a client that never proved list/abort still answers a fork reply")
+    assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_one", toSessionID: "ses_one_fork" }])
+    assert.deepEqual(reply.payload.failed, [])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.ok(
+        !calls.some((call) => call.method === "abort" || call.method === "list"),
+        "no session method is invented when the client does not have it",
+    )
+})
+
+test("tabs.fork stops only the source when session.list throws or answers an odd shape", async () => {
+    for (const listResult of ["throw", { data: "not-a-list" }]) {
+        const calls = []
+        const handlers = createTuiControlHandlers({
+            client: forkClient(calls, {
+                forks: { ses_one: "ses_one_fork" },
+                sessions: [{ id: "ses_one_child", parentID: "ses_one" }],
+                listResult,
+            }),
+            tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }] }),
+            data: sessionState({}),
+            log: silentLog,
+        })
+
+        const reply = await invoke(handlers, "tabs.fork", { id: "tf32" })
+        assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_one", toSessionID: "ses_one_fork" }])
+        assert.deepEqual(
+            calls.filter((call) => call.method === "abort").map((call) => call.sessionID),
+            ["ses_one"],
+            "an unreadable listing degrades the stop to the source alone",
+        )
+    }
+})
+
+// ── the shared close deadline and the observable degradations (rows 3658-3660) ──
+
+test("tabs.fork bounds the whole close leg by one shared deadline when no close ever lands", async () => {
+    const calls = []
+    const targets = ["ses_t1", "ses_t2", "ses_t3", "ses_t4", "ses_t5", "ses_t6"]
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: Object.fromEntries(targets.map((sessionID) => [sessionID, `${sessionID}_fork`])),
+        }),
+        tabs: fakeStrip(calls, {
+            tabs: targets.map((sessionID, index) => ({ sessionID, active: index === 0 })),
+            // Every close resolves without removing the entry: the per-tab pole
+            // alone spends 3 s each — 18 s for six tabs, 60 s for twenty, which
+            // is the reply budget before the fork/open legs are even counted.
+            ignoreClose: true,
+        }),
+        data: sessionState({}),
+        log: silentLog,
+        // The production budget is 56 s; this seam keeps the pin fast.
+        replyBudgetMs: 400,
+    })
+
+    const started = Date.now()
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf34" })
+    const elapsed = Date.now() - started
+
+    assert.equal(reply.ok, true)
+    assert.ok(elapsed < 5000, `the close leg stopped at its shared deadline (${elapsed}ms)`)
+    assert.equal(
+        calls.filter((call) => call.method === "close").length,
+        targets.length,
+        "each tab is closed once; no tab spends its own 3 s pole after the deadline",
+    )
+    assert.deepEqual(reply.payload.moves, [], "no pair is moved when no close is proven")
+    assert.deepEqual(
+        reply.payload.unclosed.map((entry) => entry.fromSessionID),
+        targets,
+        "every unclosed target is still reported, through the existing step:close entry",
+    )
+    for (const entry of reply.payload.unclosed) {
+        assert.equal(entry.step, "close")
+        assert.equal(entry.error, `tab ${entry.fromSessionID} is still listed after close`)
+        assert.equal(entry.toSessionID, `${entry.fromSessionID}_fork`)
+    }
+    assert.deepEqual(
+        reply.payload.failed,
+        reply.payload.unclosed,
+        "a bounded close keeps the existing failed/unclosed entry shape",
+    )
+})
+
+test("tabs.fork bounds the aggregate open-settle wait across many targets by one shared reply budget", async () => {
+    const calls = []
+    // Twenty targets whose opened fork tabs never land on the strip: each
+    // `waitForTab` would otherwise spend its full 1 s pole, so 20 targets alone
+    // cost 20 s — and with a per-target close pole behind it the cycle runs to
+    // 80 s, past the brain's 60 s reply timeout. The one cycle-wide deadline
+    // must cap the SUM, not just one leg.
+    const targets = Array.from({ length: 20 }, (_, index) => `ses_t${index}`)
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: Object.fromEntries(targets.map((sessionID) => [sessionID, `${sessionID}_fork`])),
+        }),
+        tabs: fakeStrip(calls, {
+            tabs: targets.map((sessionID, index) => ({ sessionID, active: index === 0 })),
+            // `open` resolves but the entry never reaches `list()`, so every
+            // open-settle wait runs to whatever the shared deadline allows —
+            // exactly the aggregate this pin bounds.
+            openLands: false,
+        }),
+        data: sessionState({}),
+        log: silentLog,
+        // The production budget is 56 s; this seam keeps the pin fast.
+        replyBudgetMs: 500,
+    })
+
+    const started = Date.now()
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf36" })
+    const elapsed = Date.now() - started
+
+    assert.equal(reply.ok, true)
+    // Twenty independent 1 s settles would be ~20 000 ms; the shared 500 ms
+    // deadline caps the aggregate, so the cycle returns in about that budget.
+    assert.ok(elapsed < 2000, `the open-settle leg was capped by the shared reply budget (${elapsed}ms)`)
+    assert.equal(reply.payload.moves.length, targets.length, "every close still lands, so every pair is reported")
+    assert.deepEqual(
+        reply.payload.degraded.map((entry) => entry.step),
+        targets.map(() => "move"),
+        "every refused slot move is still reported",
+    )
+    for (const entry of reply.payload.degraded) {
+        assert.match(entry.error, /^tabs\.move refused ses_t\d+_fork at index \d+$/)
+    }
+    assert.deepEqual(reply.payload.failed, [])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.equal(
+        calls.filter((call) => call.method === "close").length,
+        targets.length,
+        "the close is still attempted for every target",
+    )
+})
+
+test("tabs.fork reports a refused abort on the degraded list and still closes the tab", async () => {
+    const calls = []
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, { forks: { ses_one: "ses_one_fork" }, abortFailFor: ["ses_one"] }),
+        tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }] }),
+        data: sessionState({}),
+        log: silentLog,
+    })
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf35" })
+    assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_one", toSessionID: "ses_one_fork" }])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.deepEqual(
+        reply.payload.degraded,
+        [{ sessionID: "ses_one", step: "abort", error: "abort refused ses_one" }],
+        "the still-running old session reaches the reply instead of a debug line only",
+    )
+    assert.ok(
+        calls.some((call) => call.method === "close" && call.sessionID === "ses_one"),
+        "a refused abort never skips the close",
+    )
+})
+
+test("tabs.fork reports an unreadable session list on the degraded list and still forks", async () => {
+    for (const options of [{ listResult: "throw" }, { without: ["list"] }]) {
+        const calls = []
+        const handlers = createTuiControlHandlers({
+            client: forkClient(calls, {
+                forks: { ses_one: "ses_one_fork" },
+                sessions: [{ id: "ses_one_child", parentID: "ses_one" }],
+                ...options,
+            }),
+            tabs: fakeStrip(calls, { tabs: [{ sessionID: "ses_one", active: true }] }),
+            data: sessionState({}),
+            log: silentLog,
+        })
+
+        const reply = await invoke(handlers, "tabs.fork", { id: "tf36" })
+        assert.equal(reply.ok, true, "no list still forks, never throws")
+        assert.deepEqual(reply.payload.moves, [{ fromSessionID: "ses_one", toSessionID: "ses_one_fork" }])
+        assert.deepEqual(reply.payload.degraded, [
+            {
+                step: "sessions",
+                error: "client.session.list is unavailable; each target's family degrades to its source alone",
+            },
+        ])
+        assert.deepEqual(
+            calls.filter((call) => call.method === "abort").map((call) => call.sessionID),
+            ["ses_one"],
+            "the stop leg still runs, degraded to the source alone",
+        )
+    }
+})
+
+// ── tabs.close: the single-tab close command ─────────────────────────
 test("tabs.close removes one id from the strip and proves it left", async () => {
     const calls = []
     const strip = fakeStrip(calls, { tabs: measuredTabs })
