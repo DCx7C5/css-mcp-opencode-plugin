@@ -6,7 +6,7 @@
  * opencode runtime is needed. Assertions cover every guard branch, the
  * self-discovery `credential.remove` contract (the request body is empty and
  * the ACTIVE entry picks the target), the create-then-activate order,
- * idempotent install (reuse, not duplicate), activate failures, the
+ * idempotent install (same key reuses, a stale key is replaced), activate failures, the
  * fork/prompt mappings, call_failed wrapping, the five-channel registration
  * (including `tabs.fork`, whose strip semantics live in `plugins.tui.test.mjs`
  * next to the definition that boots it), and the one invariant that spans all
@@ -15,7 +15,12 @@
  */
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { availableCredentialLabels, createTuiControlHandlers, registerTuiControl } from "../plugins/tui-control.js"
+import {
+    availableCredentialLabels,
+    createTuiControlHandlers,
+    registerTuiControl,
+    rotateToNextCredential,
+} from "../plugins/tui-control.js"
 
 const KEY = "OPENCODE_API_KEY"
 const KEY_1 = "OPENCODE_API_KEY_1"
@@ -50,28 +55,53 @@ function fakeClient({
     removeError,
     forkError,
     promptError,
+    listHangsOnce = false,
 } = {}) {
     const calls = []
+    let listCalls = 0
+    // A live store, not a frozen fixture: create/activate/remove mutate it, so
+    // a row can assert what the store looks like afterwards and not only which
+    // calls were issued. `activate` models the adapter's exclusivity contract.
+    const store = entries.map((item) => ({ ...item }))
     const client = {
         credential: {
             list: async () => {
                 calls.push({ method: "list" })
+                listCalls += 1
+                if (listHangsOnce && listCalls === 1) return new Promise(() => {})
                 if (listError) throw listError
-                return { data: entries }
+                return { data: store.map((item) => ({ ...item })) }
             },
             create: async (input) => {
                 calls.push({ method: "create", input })
                 if (createError) throw createError
-                return createResult ?? { data: { id: "cred_new", label: input.label } }
+                const seq = calls.filter((call) => call.method === "create").length
+                const result = createResult ?? {
+                    data: { id: seq === 1 ? "cred_new" : `cred_new_${seq}`, label: input.label },
+                }
+                const createdID = result?.data?.id ?? result?.id
+                if (createdID) {
+                    store.push({
+                        id: createdID,
+                        integrationID: input.integrationID,
+                        label: input.label,
+                        active: false,
+                        value: input.value,
+                    })
+                }
+                return result
             },
             activate: async (input) => {
                 calls.push({ method: "activate", input })
                 if (activateError) throw activateError
+                for (const item of store) item.active = item.id === input.credentialID
                 return activateResult ?? { ok: true }
             },
             remove: async (input) => {
                 calls.push({ method: "remove", input })
                 if (removeError) throw removeError
+                const index = store.findIndex((item) => item.id === input.credentialID)
+                if (index >= 0) store.splice(index, 1)
                 return { ok: true }
             },
         },
@@ -88,14 +118,15 @@ function fakeClient({
             },
         },
     }
-    return { client, calls }
+    return { client, calls, store }
 }
 
 function build(options = {}) {
-    const { client, calls } = fakeClient(options)
+    const { installBudgetMs, ...clientOptions } = options
+    const { client, calls, store } = fakeClient(clientOptions)
     const { lines, log } = fakeLog()
-    const handlers = createTuiControlHandlers({ client, log, tabs: {}, data: {} })
-    return { handlers, calls, lines }
+    const handlers = createTuiControlHandlers({ client, log, tabs: {}, data: {}, installBudgetMs })
+    return { handlers, calls, lines, store }
 }
 
 /** Invoke one handler and return its single reply envelope. */
@@ -412,10 +443,10 @@ test("credential.install: falls back to the environment key when the request sup
     assertClean(reply, lines, ["env-secret-value", "stored-secret-value"])
 })
 
-test("credential.install: an existing label/integration is activated, never duplicated", async (t) => {
+test("credential.install: an existing label/integration with the same key is activated, never duplicated", async (t) => {
     setEnv(t, KEY_1, "env-secret-value")
     const { handlers, calls, lines } = build({
-        entries: [entry({ id: "cred_1", label: KEY_1, active: false })],
+        entries: [entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "env-secret-value" } })],
     })
 
     const reply = await run(handlers, "credential.install", { id: "i2", label: KEY_1, integrationID: "opencode" })
@@ -427,6 +458,207 @@ test("credential.install: an existing label/integration is activated, never dupl
     assert.deepEqual(names(calls), ["list", "activate"], "a retry must not create a duplicate")
     assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
     assertClean(reply, lines, ["env-secret-value", "stored-secret-value"])
+})
+
+test("credential.install: a newer key replaces the stale entry under the same label", async (t) => {
+    // The operator rotated the env value under a fixed label; activating the old
+    // entry would silently keep the exhausted token in use.
+    const { handlers, calls, lines } = build({
+        entries: [entry({ id: "cred_old", label: KEY_1, active: false })],
+        createResult: { data: { id: "cred_new" } },
+    })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2b",
+        label: KEY_1,
+        integrationID: "opencode",
+        value: "fresh-secret",
+    })
+    assert.deepEqual(reply, {
+        id: "i2b",
+        ok: true,
+        payload: { credential: { id: "cred_new", label: KEY_1 }, replaced: 1 },
+    })
+    assert.deepEqual(names(calls), ["list", "create", "activate", "remove"])
+    assert.deepEqual(calls[1].input.value, { type: "key", key: "fresh-secret" })
+    assert.deepEqual(calls[2].input, { credentialID: "cred_new" })
+    assert.deepEqual(calls[3].input, { credentialID: "cred_old" })
+    assertClean(reply, lines, ["stored-secret-value", "fresh-secret"])
+})
+
+test("credential.install: an entry whose stored key is not published is replaced, not reused", async (t) => {
+    const { handlers, calls, lines } = build({
+        entries: [entry({ id: "cred_old", label: KEY_1, active: false, value: undefined })],
+        createResult: { data: { id: "cred_new" } },
+    })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2c",
+        label: KEY_1,
+        integrationID: "opencode",
+        value: "fresh-secret",
+    })
+    assert.deepEqual(reply.payload, { credential: { id: "cred_new", label: KEY_1 }, replaced: 1 })
+    assert.deepEqual(names(calls), ["list", "create", "activate", "remove"])
+    assertClean(reply, lines, ["fresh-secret"])
+})
+
+test("credential.install: a refused stale removal still succeeds and reports the id", async (t) => {
+    const { handlers, calls, lines } = build({
+        entries: [entry({ id: "cred_old", label: KEY_1, active: false })],
+        createResult: { data: { id: "cred_new" } },
+        removeError: new Error("remove refused stored-secret-value"),
+    })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2d",
+        label: KEY_1,
+        integrationID: "opencode",
+        value: "fresh-secret",
+    })
+    assert.deepEqual(reply, {
+        id: "i2d",
+        ok: true,
+        payload: { credential: { id: "cred_new", label: KEY_1 }, stale: ["cred_old"] },
+    })
+    assert.deepEqual(names(calls), ["list", "create", "activate", "remove"])
+    assertClean(reply, lines, ["stored-secret-value", "fresh-secret"])
+})
+
+test("credential.install: a rejected list scrubs a managed value that is not the install key", async (t) => {
+    // The listing normally supplies the scrub set; a failed one must not turn
+    // an echoed value of ANOTHER managed label into a log line. The install key
+    // alone cannot redact this message.
+    setEnv(t, KEY_1, "env-secret-value")
+    const { handlers, calls, lines } = build({ listError: new Error("bridge down for env-secret-value") })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2e",
+        label: KEY,
+        integrationID: "opencode",
+        value: "wire-secret",
+    })
+    assert.deepEqual(reply, {
+        id: "i2e",
+        ok: false,
+        payload: { error: { code: "call_failed", message: "bridge down for [redacted]" } },
+    })
+    assert.deepEqual(names(calls), ["list"])
+    assertClean(reply, lines, ["env-secret-value", "wire-secret"])
+})
+
+test("credential.install: a bare-string stored value is compared like a key object", async (t) => {
+    setEnv(t, KEY_1, "env-secret-value")
+    const { handlers, calls, lines } = build({
+        entries: [entry({ id: "cred_1", label: KEY_1, value: "env-secret-value" })],
+    })
+
+    const reply = await run(handlers, "credential.install", { id: "i2f", label: KEY_1, integrationID: "opencode" })
+    assert.deepEqual(reply.payload, { credential: { id: "cred_1", label: KEY_1 }, reused: true })
+    assert.deepEqual(names(calls), ["list", "activate"])
+    assertClean(reply, lines, ["env-secret-value"])
+})
+
+test("credential.install: an integrationID other than opencode is foreign_integration", async (t) => {
+    const { handlers, calls, lines } = build()
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2g",
+        label: KEY,
+        integrationID: "anthropic",
+        value: "wire-secret",
+    })
+    assert.deepEqual(reply, { id: "i2g", ok: false, payload: { error: { code: "foreign_integration" } } })
+    assert.deepEqual(names(calls), [])
+    assertClean(reply, lines, ["wire-secret"])
+})
+
+test("credential.install: the sweep spares another integration's entry under the same label", async (t) => {
+    const { handlers, calls, lines } = build({
+        entries: [
+            entry({ id: "cred_other", label: KEY_1, integrationID: "anthropic" }),
+            entry({ id: "cred_old", label: KEY_1 }),
+        ],
+        createResult: { data: { id: "cred_new" } },
+    })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2h",
+        label: KEY_1,
+        integrationID: "opencode",
+        value: "fresh-secret",
+    })
+    assert.deepEqual(reply.payload, { credential: { id: "cred_new", label: KEY_1 }, replaced: 1 })
+    assert.deepEqual(names(calls), ["list", "create", "activate", "remove"])
+    assert.deepEqual(calls[3].input, { credentialID: "cred_old" })
+    assertClean(reply, lines, ["stored-secret-value", "fresh-secret"])
+})
+
+test("credential.install: two stale copies are both replaced, and a repeated id is removed once", async (t) => {
+    const { handlers, calls, lines } = build({
+        entries: [
+            entry({ id: "cred_a", label: KEY_1 }),
+            entry({ id: "cred_b", label: KEY_1 }),
+            entry({ id: "cred_a", label: KEY_1 }),
+        ],
+        createResult: { data: { id: "cred_new" } },
+    })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2i",
+        label: KEY_1,
+        integrationID: "opencode",
+        value: "fresh-secret",
+    })
+    assert.deepEqual(reply.payload, { credential: { id: "cred_new", label: KEY_1 }, replaced: 2 })
+    assert.deepEqual(names(calls), ["list", "create", "activate", "remove", "remove"])
+    assertClean(reply, lines, ["stored-secret-value", "fresh-secret"])
+})
+
+test("credential.install: a retry after a refused sweep reuses and retries the removal", async (t) => {
+    // The live entry already holds the new key, but the old copy survived the
+    // previous refused removal. The retry must not report success and forget it.
+    const { handlers, calls, lines } = build({
+        entries: [
+            entry({ id: "cred_live", label: KEY_1, value: { type: "key", key: "fresh-secret" } }),
+            entry({ id: "cred_old", label: KEY_1 }),
+        ],
+    })
+
+    const reply = await run(handlers, "credential.install", {
+        id: "i2j",
+        label: KEY_1,
+        integrationID: "opencode",
+        value: "fresh-secret",
+    })
+    assert.deepEqual(reply.payload, { credential: { id: "cred_live", label: KEY_1 }, reused: true, replaced: 1 })
+    assert.deepEqual(names(calls), ["list", "activate", "remove"])
+    assert.deepEqual(calls[2].input, { credentialID: "cred_old" })
+    assertClean(reply, lines, ["stored-secret-value", "fresh-secret"])
+})
+
+test("credential.install: two overlapping installs are serialised, never interleaved", async () => {
+    const { handlers, calls, lines, store } = build()
+
+    const first = run(handlers, "credential.install", { id: "i2k", label: KEY, integrationID: "opencode", value: "one" })
+    const second = run(handlers, "credential.install", { id: "i2l", label: KEY, integrationID: "opencode", value: "two" })
+    const [a, b] = await Promise.all([first, second])
+
+    assert.deepEqual(names(calls), ["list", "create", "activate", "list", "create", "activate", "remove"])
+    // The second install's listing saw the first install's credential, so the
+    // store ends with exactly one entry — the one holding the newer key, active.
+    assert.deepEqual(store, [
+        {
+            id: "cred_new_2",
+            integrationID: "opencode",
+            label: KEY,
+            active: true,
+            value: { type: "key", key: "two" },
+        },
+    ])
+    assert.equal(b.ok, true)
+    assertClean(a, lines, ["one", "two"])
+    assertClean(b, lines, ["one", "two"])
 })
 
 test("credential.install: a missing environment value is no_env and never touches the client", async (t) => {
@@ -602,4 +834,123 @@ test("registerTuiControl registers all six channels on the shared onPush registr
         "tabs.fork",
     ])
     assert.throws(() => registerTuiControl({ client }), /already has a handler/)
+})
+
+test("credential.install: a hung adapter call is bounded and does not wedge the queue", async (t) => {
+    // The brain waits 5 s for a reply, and installs are serialised, so one
+    // adapter call that never settles would block every later install for the
+    // life of the process. The budget must cut the first install loose and
+    // leave the second one free to run.
+    setEnv(t, KEY, "env-secret-value")
+    const { handlers, calls, lines } = build({ installBudgetMs: 25, listHangsOnce: true })
+
+    const first = await run(handlers, "credential.install", {
+        id: "i3a",
+        label: KEY,
+        integrationID: "opencode",
+        value: "wire-one",
+    })
+    assert.equal(first.ok, false)
+    assert.equal(first.payload.error.code, "call_failed")
+    assert.match(first.payload.error.message, /install budget/)
+
+    const second = await run(handlers, "credential.install", {
+        id: "i3b",
+        label: KEY,
+        integrationID: "opencode",
+        value: "wire-two",
+    })
+    assert.equal(second.ok, true, "the second install must not queue behind the hung one")
+    assert.deepEqual(second.payload.credential, { id: "cred_new", label: KEY })
+    assert.deepEqual(names(calls), ["list", "list", "create", "activate"])
+    assertClean(first, lines, ["wire-one", "wire-two"])
+    assertClean(second, lines, ["wire-one", "wire-two"])
+})
+
+// ── rotation: the next managed slot on every reconnect ────────────────
+
+test("rotateToNextCredential activates the slot after the active one", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true }),
+            entry({ id: "cred_1", label: KEY_1, active: false }),
+            entry({ id: "cred_2", label: "OPENCODE_API_KEY_2", active: false }),
+        ],
+    })
+
+    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY_1)
+    assert.deepEqual(names(calls), ["list", "activate"])
+    assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
+})
+
+test("rotateToNextCredential wraps from the last slot back to the first", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: false }),
+            entry({ id: "cred_1", label: KEY_1, active: false }),
+            entry({ id: "cred_2", label: "OPENCODE_API_KEY_2", active: true }),
+        ],
+    })
+
+    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY)
+    assert.deepEqual(calls[1].input, { credentialID: "cred_0" })
+})
+
+test("rotateToNextCredential starts at the first slot when nothing managed is active", async () => {
+    const { client, calls } = fakeClient({
+        entries: [entry({ id: "cred_1", label: KEY_1 }), entry({ id: "cred_0", label: KEY })],
+    })
+
+    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY)
+    assert.deepEqual(calls[1].input, { credentialID: "cred_0" })
+})
+
+test("rotateToNextCredential ignores another integration and an unmanaged label", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_tav", label: "Tavily", integrationID: "tavily", active: true }),
+            entry({ id: "cred_x", label: "OPENCODE_API_KEY_BACKUP", active: true }),
+            entry({ id: "cred_0", label: KEY, active: true }),
+            entry({ id: "cred_1", label: KEY_1, active: false }),
+        ],
+    })
+
+    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY_1)
+    assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
+})
+
+test("rotateToNextCredential does nothing when only one slot is stored", async () => {
+    const { client, calls } = fakeClient({ entries: [entry({ id: "cred_0", label: KEY, active: true })] })
+
+    assert.equal(await rotateToNextCredential(client, fakeLog().log), null)
+    assert.deepEqual(names(calls), ["list"])
+})
+
+test("rotateToNextCredential never throws on a listing or activation failure", async () => {
+    const { lines, log } = fakeLog()
+    const broken = fakeClient({ listError: new Error("bridge down for stored-secret-value") })
+
+    assert.equal(await rotateToNextCredential(broken.client, log), null)
+    assertClean({}, lines, ["stored-secret-value"])
+
+    const refused = fakeClient({
+        entries: [entry({ id: "cred_0", label: KEY, active: true }), entry({ id: "cred_1", label: KEY_1 })],
+        activateError: new Error("activation refused"),
+    })
+    assert.equal(await rotateToNextCredential(refused.client, log), null)
+    assert.ok(lines.some((line) => line.includes("rotation: failed")), "the failure is logged")
+})
+
+test("rotateToNextCredential logs the label only, never a key", async () => {
+    const { client } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-zero" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-one" } }),
+        ],
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log), KEY_1)
+    assert.ok(lines.some((line) => line.includes(KEY_1)))
+    assertClean({}, lines, ["secret-zero", "secret-one"])
 })

@@ -13,7 +13,7 @@
  * the logic separate lets `node --test` exercise it without that package.
  */
 import { PLUGIN_PREFIX, rpc, startBridge, timeouts } from "./transport.js"
-import { registerTuiControl, noteFocusedTab } from "./tui-control.js"
+import { registerTuiControl, noteFocusedTab, rotateToNextCredential } from "./tui-control.js"
 
 /** Republish cadence: tabs change on open/close/focus, not on every token. */
 export const TABS_INTERVAL_MS = 15000
@@ -163,8 +163,9 @@ function readTabs(context) {
  * @param {{
  *   send?: typeof rpc,
  *   intervalMs?: number,
- *   boot?: (input: { part: "tui" }) => void,
+ *   boot?: (input: { part: "tui", onReconnect?: () => void }) => void,
  *   register?: typeof registerTuiControl,
+ *   rotate?: typeof rotateToNextCredential,
  * }} [options]
  * @returns {{ id: string, setup: (context: object) => () => void }}
  */
@@ -173,6 +174,7 @@ export function createTuiDefinition({
     intervalMs = TABS_INTERVAL_MS,
     boot = startBridge,
     register = registerTuiControl,
+    rotate = rotateToNextCredential,
 } = {}) {
     const tabsDefinition = createTabsDefinition({ send, intervalMs })
     return {
@@ -180,7 +182,24 @@ export function createTuiDefinition({
         setup(context) {
             const log = context?.log
             try {
-                boot({ part: "tui" })
+                // Every successful (re)connect to the brain advances the active
+                // credential to the next managed slot: a reconnect means the key
+                // the previous attempt used is the one that just failed. The
+                // rotation is contained on both sides (the hook swallows a throw,
+                // the rotation returns null instead of rejecting), so a store it
+                // cannot read never costs the TUI its bridge or its tab strip.
+                boot({
+                    part: "tui",
+                    onReconnect: () => {
+                        try {
+                            void Promise.resolve(rotate(context?.client, log)).catch(() => {})
+                        } catch {
+                            // A rotation that cannot run must never cost the bridge
+                            // its connection, so both failure shapes are swallowed:
+                            // a synchronous throw and a rejected promise.
+                        }
+                    },
+                })
             } catch (error) {
                 noteBootFailure(log, "startBridge", error)
             }

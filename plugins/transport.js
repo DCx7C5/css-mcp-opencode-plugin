@@ -1251,7 +1251,11 @@ class SocketPool {
                         log.debug(`pool: ignoring orphan response id=${String(msg.id).slice(0, 8)}`)
                     }
                 } catch (err) {
-                    log.error(`pool: JSON parse error: ${err.message}`, raw.slice(0, 200))
+                    // Never log the payload or the engine's message: this socket
+                    // carries secret-bearing channels (credential.install), and
+                    // V8/JSC both quote a window of the failing input inside
+                    // `err.message`. Name and size are enough to debug.
+                    log.error(`pool: JSON parse error on a ${raw.length}-char line (${err.name})`)
                 }
             }
         })
@@ -1628,7 +1632,7 @@ let activeClient = null
  * handshake so the brain can tell its connections apart; a missing or
  * unknown value is ignored and the handshake omits the field.
  *
- * @param {{ client?: import("@opencode-ai/sdk").SdkClient, directory?: string, worktree?: string, project?: { name?: string, id?: string }, part?: "server"|"tui" }} input
+ * @param {{ client?: import("@opencode-ai/sdk").SdkClient, directory?: string, worktree?: string, project?: { name?: string, id?: string }, part?: "server"|"tui", onReconnect?: () => void }} input
  */
 export function startBridge(input) {
     activeClient = input?.client ?? null
@@ -1655,7 +1659,21 @@ export function startBridge(input) {
 
     // Kick off the bootstrap handshake immediately so the first hook call
     // already knows the brain's capabilities. Re-applied on every reconnect.
-    pool.onConnect = startBootstrap
+    //
+    // `onReconnect` rides the same hook, so a caller can react to a reconnect
+    // without owning the pool: the TUI part rotates the active credential here,
+    // because a reconnect means the key the last attempt used is the one that
+    // failed. It runs AFTER the handshake (the brain's capabilities are already
+    // known) and its failure is swallowed — a rotation that cannot run must
+    // never cost the bridge its connection.
+    pool.onConnect = () => {
+        startBootstrap()
+        try {
+            input?.onReconnect?.()
+        } catch (error) {
+            log.warn(`reconnect hook failed: ${error?.name ?? "Error"}`)
+        }
+    }
     startBootstrap()
 }
 

@@ -8,9 +8,15 @@
  * `credential.install` takes the key from the request body when the css-mcp
  * brain supplies one (the server reads OPENCODE_API_KEY + _1.._5 from its own
  * config, so the value travels over the local plugin socket), and falls back to
- * `process.env[label]` in the TUI process; either value goes straight to the
- * adapter's `credential.create`. `credential.remove` discovers its target from
+ * `process.env[label]` in the TUI process; the install path reuses the entry
+ * whose stored key matches and otherwise creates one, activates it and removes
+ * the older copies. `credential.remove` discovers its target from
  * the adapter listing and never accepts an id or a label from the request.
+ *
+ * `rotateToNextCredential` is the reconnect side of the same store: the TUI
+ * part calls it from the bridge's reconnect hook, so every reconnect to the
+ * brain advances the active credential to the next managed slot instead of
+ * retrying the key that just failed.
  *
  * The module deliberately imports no runtime-only package — `onPush` comes
  * from the shared transport — so `node --test` can drive every branch with a
@@ -189,6 +195,25 @@ function credentialSecrets(entries) {
 }
 
 /**
+ * The key a listing entry exposes, or `null` when the adapter does not publish
+ * the stored value.
+ *
+ * The install path compares this against the key it is about to store: an
+ * entry whose stored key cannot be proven equal is REPLACED, never activated,
+ * because activating it would silently keep an older token under the same
+ * label. The two shapes are the ones `credentialSecrets` already reads.
+ *
+ * @param {unknown} entry
+ * @returns {string | null}
+ */
+function storedCredentialKey(entry) {
+    const value = isObject(entry) ? entry.value : null
+    if (typeof value === "string") return value
+    if (isObject(value) && typeof value.key === "string") return value.key
+    return null
+}
+
+/**
  * Every managed credential value this process's environment holds, for message
  * scrubbing only.
  *
@@ -312,31 +337,139 @@ async function removeCredential(client, debug) {
 }
 
 /**
+ * Install-budget ceiling for one whole install (guards, listing, create,
+ * activate and sweep together).
+ *
+ * The brain waits only `_PLUGIN_REPLY_TIMEOUT` (5 s) for a plugin reply, and
+ * installs are serialised, so a single adapter call that never settles would
+ * wedge the channel for the process lifetime: every later install — including
+ * the brain's retry — would queue behind it and time out. Every adapter call is
+ * therefore raced against one absolute deadline derived from this budget.
+ */
+const INSTALL_BUDGET_MS = 4000
+
+/**
+ * Resolve *promise*, or reject once *deadline* (epoch milliseconds) passes.
+ *
+ * The abandoned call keeps its handler attached, so a late settlement is
+ * swallowed rather than surfacing as an unhandled rejection; the deadline is
+ * what bounds the queue, never a race that lets the next install start while
+ * the previous one's adapter call can still mutate the store.
+ *
+ * @param {Promise<unknown>} promise
+ * @param {number} deadline
+ * @returns {Promise<unknown>}
+ */
+function beforeDeadline(promise, deadline) {
+    const remaining = Math.max(0, deadline - Date.now())
+    let timer
+    const expired = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("adapter call exceeded the install budget")), remaining)
+    })
+    return Promise.race([promise, expired]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Remove every same-label copy whose stored key is not the key just installed.
+ *
+ * Runs on both install branches. Comparing keys is what makes a refused sweep
+ * recoverable: the next attempt reuses the live credential and retries the
+ * removal, instead of reporting success and forgetting the stale copy. An entry
+ * whose stored key the adapter does not publish cannot be proven equal, so it
+ * is removed too. Ids are deduped — a listing that repeats a row must not issue
+ * two removes for one credential. Removal happens after activation, so the
+ * store is never left with zero active credentials, and a refused removal is
+ * reported, never fatal: the install already succeeded.
+ *
+ * @param {object} client
+ * @param {object[]} candidates
+ * @param {string} keepId
+ * @param {string} key
+ * @param {number} deadline
+ * @returns {Promise<{ replaced: number, stale: string[] }>}
+ */
+async function sweepStaleCredentials(client, candidates, keepId, key, deadline) {
+    const staleIds = [
+        ...new Set(
+            candidates
+                .filter((entry) => entry.id !== keepId && storedCredentialKey(entry) !== key)
+                .map((entry) => entry.id),
+        ),
+    ]
+    const stale = []
+    for (const staleId of staleIds) {
+        try {
+            await beforeDeadline(call(() => client.credential.remove({ credentialID: staleId })), deadline)
+        } catch {
+            stale.push(staleId)
+        }
+    }
+    return { replaced: staleIds.length - stale.length, stale }
+}
+
+/**
+ * One install at a time in this process.
+ *
+ * The brain retries an install whose reply timed out, so two calls can overlap;
+ * interleaved listings would let one call's sweep remove the credential the
+ * other just created. Serialising the whole handler — guards included — makes
+ * the second call see the first call's result instead of racing it. The queue
+ * is module state, i.e. one per opencode process: two processes sharing one
+ * credential store are not coordinated, so a sweep can only compare the keys
+ * its own listing exposes.
+ */
+let installQueue = Promise.resolve()
+
+/**
  * Install (or reuse) the credential for one label.
  *
  * The label must be a managed one (`isManagedLabel`): a reply naming any other
  * environment variable is refused `foreign_label` before the value is read, so
- * the install path enforces the same invariant as `credential.remove`.
+ * the install path enforces the same invariant as `credential.remove`. The
+ * integration must be the opencode one, matching the removal channel's scope.
  *
  * Idempotent: a retry after a lost reply lists first and activates the entry
- * that already carries the same label/integration instead of creating a
- * duplicate. The key is taken from the request body when the brain supplies one
- * (the css-mcp server reads OPENCODE_API_KEY + _1.._5 from its own config), and
- * otherwise from the local environment: `process.env[label]`. Both are treated
- * as secrets — never echoed in a reply, a log line or an error message.
+ * that already carries the same label/integration AND the same key, so a
+ * second copy is never created. An entry whose stored key differs from — or
+ * cannot be compared with — the key about to be stored is REPLACED (create,
+ * activate, then remove the older copies), on the reuse branch too: the
+ * rotation exists to install the new token under the label, and activating —
+ * or keeping — an old entry would silently keep an exhausted key in use. The
+ * key is taken from the request body when the brain supplies one (the css-mcp
+ * server reads OPENCODE_API_KEY + _1.._5 from its own config), and otherwise
+ * from the local environment: `process.env[label]`. Both are treated as
+ * secrets — never echoed in a reply, a log line or an error message.
  *
  * @param {object} client
  * @param {object} body
  * @param {(message: string) => void} debug
+ * @param {number} [budgetMs]
  */
-async function installCredential(client, body, debug) {
+async function installCredential(client, body, debug, budgetMs = INSTALL_BUDGET_MS) {
+    const deadline = Date.now() + budgetMs
+    const runOnce = () => installCredentialOnce(client, body, debug, deadline)
+    const result = installQueue.then(runOnce, runOnce)
+    installQueue = result.then(
+        () => undefined,
+        () => undefined,
+    )
+    return result
+}
+
+/** @param {object} client @param {object} body @param {(message: string) => void} debug @param {number} deadline */
+async function installCredentialOnce(client, body, debug, deadline) {
     const label = typeof body?.label === "string" ? body.label : ""
-    const integrationID =
+    const requestedIntegration =
         typeof body?.integrationID === "string" && body.integrationID ? body.integrationID : OPENCODE_INTEGRATION
     if (!isManagedLabel(label)) {
         debug("credential.install: label is outside the managed set")
         return failure("foreign_label")
     }
+    if (requestedIntegration !== OPENCODE_INTEGRATION) {
+        debug("credential.install: integrationID is not the opencode integration")
+        return failure("foreign_integration")
+    }
+    const integrationID = OPENCODE_INTEGRATION
     const supplied = typeof body?.value === "string" ? body.value : ""
     const fromEnv = typeof process.env[label] === "string" ? process.env[label] : ""
     const key = supplied || fromEnv
@@ -348,12 +481,16 @@ async function installCredential(client, body, debug) {
 
     let entries
     try {
-        entries = listedEntries(await call(() => client.credential.list()))
+        entries = listedEntries(await beforeDeadline(call(() => client.credential.list()), deadline))
     } catch (error) {
-        return failure("call_failed", { message: sanitize(error, secrets) })
+        // The listing is the only source of stored values, so a failed listing
+        // is scrubbed with the environment's managed values as well — the same
+        // set `credential.remove` uses on this path.
+        return failure("call_failed", { message: sanitize(error, [...secrets, ...environmentSecrets()]) })
     }
+    const adapterSecrets = [...secrets, ...credentialSecrets(entries)]
 
-    const existing = entries.find(
+    const sameLabel = entries.filter(
         (entry) =>
             isObject(entry) &&
             entry.label === label &&
@@ -361,21 +498,34 @@ async function installCredential(client, body, debug) {
             typeof entry.id === "string" &&
             entry.id.length > 0,
     )
+    // Reuse only when the stored key is provably the one about to be installed.
+    // A retry after a lost reply carries the same key, so it still reuses; a
+    // newer token under an old label must never be silently discarded.
+    const existing = sameLabel.find((entry) => storedCredentialKey(entry) === key)
     if (existing) {
         try {
-            await call(() => client.credential.activate({ credentialID: existing.id }))
+            await beforeDeadline(call(() => client.credential.activate({ credentialID: existing.id })), deadline)
         } catch {
             return failure("activate_failed", { credentialID: existing.id })
         }
-        debug(`credential.install: reused credentialID=${existing.id}`)
-        return success({ credential: { id: existing.id, label }, reused: true })
+        const swept = await sweepStaleCredentials(client, sameLabel, existing.id, key, deadline)
+        debug(`credential.install: reused credentialID=${existing.id} replaced=${swept.replaced}`)
+        return success({
+            credential: { id: existing.id, label },
+            reused: true,
+            ...(swept.replaced > 0 ? { replaced: swept.replaced } : {}),
+            ...(swept.stale.length > 0 ? { stale: swept.stale } : {}),
+        })
     }
 
     let created
     try {
-        created = await call(() => client.credential.create({ integrationID, label, value: { type: "key", key } }))
+        created = await beforeDeadline(
+            call(() => client.credential.create({ integrationID, label, value: { type: "key", key } })),
+            deadline,
+        )
     } catch (error) {
-        return failure("call_failed", { message: sanitize(error, secrets) })
+        return failure("call_failed", { message: sanitize(error, adapterSecrets) })
     }
     const credentialID = createdId(created)
     if (!credentialID) {
@@ -383,13 +533,109 @@ async function installCredential(client, body, debug) {
     }
 
     try {
-        await call(() => client.credential.activate({ credentialID }))
+        await beforeDeadline(call(() => client.credential.activate({ credentialID })), deadline)
     } catch {
         return failure("activate_failed", { credentialID })
     }
 
-    debug(`credential.install: created credentialID=${credentialID}`)
-    return success({ credential: { id: credentialID, label } })
+    // The new credential is active; older copies under the same label are
+    // removed so a rotation never leaves expired tokens behind.
+    const swept = await sweepStaleCredentials(client, sameLabel, credentialID, key, deadline)
+    debug(`credential.install: created credentialID=${credentialID} replaced=${swept.replaced}`)
+    return success({
+        credential: { id: credentialID, label },
+        ...(swept.replaced > 0 ? { replaced: swept.replaced } : {}),
+        ...(swept.stale.length > 0 ? { stale: swept.stale } : {}),
+    })
+}
+
+/**
+ * Rotation order for managed labels: each base first, then its numbered
+ * variants ascending, TOKEN before KEY — the same order the brain walks its
+ * own pool in.
+ *
+ * @param {string[]} labels
+ * @returns {string[]}
+ */
+function managedOrder(labels) {
+    const rank = (label) => {
+        for (const [index, base] of KEY_BASES.entries()) {
+            if (label === base) return index * 100000
+            if (!label.startsWith(`${base}_`)) continue
+            const suffix = Number(label.slice(base.length + 1))
+            if (Number.isFinite(suffix)) return index * 100000 + suffix
+        }
+        return Number.MAX_SAFE_INTEGER
+    }
+    return [...labels].sort((left, right) => rank(left) - rank(right) || left.localeCompare(right))
+}
+
+/**
+ * Activate the managed credential AFTER the one currently active.
+ *
+ * Runs on every TUI↔brain reconnect: a reconnect means the previous attempt's
+ * key is the one that just failed, so the next attempt must present a
+ * different account. The order is `managedOrder` (base first, then numbered
+ * variants, TOKEN before KEY), it wraps from the last slot back to the first,
+ * and it is derived from the STORE listing — not from `process.env` — because
+ * the brain installs the values and the TUI process may hold none of them.
+ *
+ * Only managed labels of the `opencode` integration are candidates, so a
+ * Tavily key or an unrelated account is never switched. Nothing here reads a
+ * credential value: the adapter listing supplies ids and labels only, and a
+ * label is the only thing logged.
+ *
+ * Failure is contained: a listing or activation error is logged and returns
+ * `null`, because a rotation that cannot run must never break the reconnect
+ * that triggered it.
+ *
+ * @param {object} client
+ * @param {{ debug?: (message: string) => void } | null | undefined} log
+ * @returns {Promise<string | null>} the label activated, or `null`
+ */
+export async function rotateToNextCredential(client, log) {
+    const debug = (message) => {
+        try {
+            log?.debug?.(`[tui-control] ${message}`)
+        } catch {
+            // Logging may never break a rotation.
+        }
+    }
+    try {
+        const entries = listedEntries(await call(() => client.credential.list()))
+        const managed = entries.filter(
+            (entry) =>
+                isObject(entry) &&
+                entry.integrationID === OPENCODE_INTEGRATION &&
+                isManagedLabel(entry.label) &&
+                typeof entry.id === "string" &&
+                entry.id.length > 0,
+        )
+        if (managed.length === 0) {
+            debug("rotation: no managed credential in the store")
+            return null
+        }
+        const order = managedOrder([...new Set(managed.map((entry) => entry.label))])
+        if (order.length < 2) {
+            debug(`rotation: only ${order[0]} is stored, nothing to switch to`)
+            return null
+        }
+        const active = managed.filter((entry) => entry.active === true)
+        const currentLabel = active.length === 1 ? active[0].label : null
+        const currentIndex = currentLabel === null ? -1 : order.indexOf(currentLabel)
+        const nextLabel = order[(currentIndex + 1) % order.length]
+        const target = managed.find((entry) => entry.label === nextLabel)
+        if (!target) {
+            debug(`rotation: no stored credential for ${nextLabel}`)
+            return null
+        }
+        await call(() => client.credential.activate({ credentialID: target.id }))
+        debug(`rotation: activated ${nextLabel}`)
+        return nextLabel
+    } catch (error) {
+        debug(`rotation: failed (${error?.name ?? "Error"})`)
+        return null
+    }
 }
 
 /** @param {object} client @param {object} body */
@@ -1528,10 +1774,11 @@ const handlerFor = (implementation) => async (body, reply) => {
  *   data?: object,
  *   log?: { debug?: (message: string) => void },
  *   replyBudgetMs?: number,
+ *   installBudgetMs?: number,
  * }} [input]
  * @returns {Record<string, (body: object, reply: (id: string, ok: boolean, payload?: object) => void) => Promise<void>>}
  */
-export function createTuiControlHandlers({ client, tabs, data, log, replyBudgetMs } = {}) {
+export function createTuiControlHandlers({ client, tabs, data, log, replyBudgetMs, installBudgetMs } = {}) {
     const debug = (message) => {
         try {
             log?.debug?.(`[tui-control] ${message}`)
@@ -1541,7 +1788,7 @@ export function createTuiControlHandlers({ client, tabs, data, log, replyBudgetM
     }
     return {
         "credential.remove": handlerFor(() => removeCredential(client, debug)),
-        "credential.install": handlerFor((body) => installCredential(client, body, debug)),
+        "credential.install": handlerFor((body) => installCredential(client, body, debug, installBudgetMs)),
         "session.fork": handlerFor((body) => forkSession(client, body)),
         "session.prompt": handlerFor((body) => promptSession(client, body)),
         "tabs.close": handlerFor((body) => closeSessionTab(tabs, body, debug)),
@@ -1551,7 +1798,7 @@ export function createTuiControlHandlers({ client, tabs, data, log, replyBudgetM
 
 /**
  * Register the TUI control consumers on their onPush channels.
- * @param {{ client?: object, tabs?: object, data?: object, log?: { debug?: (message: string) => void }, replyBudgetMs?: number }} [input]
+ * @param {{ client?: object, tabs?: object, data?: object, log?: { debug?: (message: string) => void }, replyBudgetMs?: number, installBudgetMs?: number }} [input]
  * @returns {ReturnType<typeof createTuiControlHandlers>}
  */
 export function registerTuiControl(input = {}) {

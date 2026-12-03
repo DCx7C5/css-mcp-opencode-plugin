@@ -268,7 +268,8 @@ test("createTuiDefinition boots startBridge({part:'tui'}) with no client before 
     assert.equal(typeof cleanup, "function")
 
     assert.equal(boots.length, 1, "startBridge is booted exactly once")
-    assert.deepEqual(boots[0], { part: "tui" })
+    assert.equal(boots[0].part, "tui")
+    assert.equal(typeof boots[0].onReconnect, "function", "the reconnect hook rides the boot input")
     assert.equal(Object.hasOwn(boots[0], "client"), false, "the TUI part must install no client")
     assert.equal(registrations.length, 1, "the control channels are registered once")
     assert.deepEqual(order, ["startBridge", "registerTuiControl", "publish"])
@@ -277,8 +278,53 @@ test("createTuiDefinition boots startBridge({part:'tui'}) with no client before 
     cleanup()
 })
 
-test("createTuiDefinition hands the context's own client, strip, state bus and logger to the controls", () => {
-    const tabs = { enabled: () => true, list: () => measuredTabs }
+test("createTuiDefinition rotates the credential on every reconnect, after the handshake", () => {
+    const { context } = fakeContext({ tabs: measuredTabs })
+    const boots = []
+    const rotated = []
+    const definition = createTuiDefinition({
+        intervalMs: 1000,
+        boot: (input) => boots.push(input),
+        register: () => {},
+        send: async () => {},
+        rotate: async (client, log) => {
+            rotated.push({ client, log })
+            return "OPENCODE_API_KEY_1"
+        },
+    })
+
+    const cleanup = definition.setup(context)
+    assert.equal(rotated.length, 0, "the hook must not fire before a connect")
+
+    boots[0].onReconnect()
+    boots[0].onReconnect()
+
+    assert.equal(rotated.length, 2, "every reconnect rotates")
+    assert.equal(rotated[0].client, context.client, "the rotation uses the TUI context's client")
+    assert.equal(rotated[0].log, context.log)
+    cleanup()
+})
+
+test("createTuiDefinition survives a rotation that throws synchronously", () => {
+    const { context } = fakeContext({ tabs: measuredTabs })
+    const boots = []
+    const sends = []
+    const cleanup = createTuiDefinition({
+        intervalMs: 1000,
+        boot: (input) => boots.push(input),
+        register: () => {},
+        send: async (...args) => sends.push(args),
+        rotate: () => {
+            throw new Error("adapter gone")
+        },
+    }).setup(context)
+
+    assert.doesNotThrow(() => boots[0].onReconnect())
+    assert.equal(sends.length, 1, "the tab publisher still published")
+    cleanup()
+})
+
+test("createTuiDefinition hands the context's own client, strip, state bus and logger to the controls", () => {    const tabs = { enabled: () => true, list: () => measuredTabs }
     const client = { session: {} }
     const data = { session: { get: () => undefined } }
     const log = { debug: () => {} }

@@ -383,13 +383,43 @@ part and the transport resolves each reply by id; besides the credential and
 per-session channels (`credential.remove`, `credential.install`,
 `session.fork`, `session.prompt`), this file owns the two tab channels.
 
-`credential.install` (body `{label, integrationID, value?}`) creates or reuses
-the entry for the label and activates it. The key is taken from `body.value`
-when the css-mcp brain supplies one — the server reads `OPENCODE_API_KEY` plus
-`_1`..`_5` from its own config, so the token travels over the local socket and
-is stored under the env-var-name label — and otherwise from
-`process.env[label]` in the TUI process. Either value is a secret: never echoed
-in a reply, never written to a log line, and scrubbed from adapter errors.
+`credential.install` (body `{label, integrationID, value?}`, reply
+`{credential: {id, label}, reused?, replaced?, stale?}`) creates or reuses the
+entry for the label and activates it. The label must be a managed one
+(`foreign_label` otherwise) and the integration must be `opencode`
+(`foreign_integration`), the same scope `credential.remove` enforces. Installs
+are serialised in this process, so a retry that overlaps the call it retries
+cannot interleave its listing with another sweep, and each adapter call is
+raced against one whole-install budget (4 s, inside the brain's 5 s reply
+wait) — a hung adapter call fails its install instead of blocking every later
+one. The key is taken from
+`body.value` when the css-mcp brain supplies one — the server reads
+`OPENCODE_API_KEY` plus `_1`..`_5` from its own config, so the token travels
+over the local socket and is stored under the env-var-name label — and
+otherwise from `process.env[label]` in the TUI process. Reuse (`reused: true`)
+requires the stored key to equal the key about to be installed, so a retry
+after a lost reply still reuses; every same-label entry whose stored key
+differs from the installed one is removed on both branches — after activation,
+so the store is never left with nothing active — and the reply counts them in
+`replaced` (omitted when zero), naming in `stale` any id whose removal was
+refused (a later attempt retries it), because keeping or activating a stale
+entry would silently leave an exhausted token in use. Either value is a secret: never echoed in a reply,
+never written to a log line, and scrubbed from adapter errors; the transport
+logs only a parse error's name and line length, never the payload or the
+engine's message, because both quote part of the failing input.
+
+The TUI part rotates on every connect: `startBridge({part: "tui", onReconnect})`
+fires the hook after each successful (re)connect to the brain, and the hook
+calls `rotateToNextCredential`. It lists the store, keeps only managed labels of
+the `opencode` integration, orders them base first then numbered variants
+(ascending, `TOKEN` before `KEY`), and activates the slot AFTER the active one,
+wrapping from the last back to the first; with fewer than two slots stored it
+does nothing. The order comes from the store, not from `process.env`, because
+the brain installs the values and the TUI process may hold none of them. The
+rotation reads no credential value — ids and labels only, and a label is the
+only thing logged — and it never throws: a listing or activation failure is
+logged and dropped, so a store it cannot read never costs the bridge its
+connection.
 
 `tabs.fork` (body `{}`, reply `{moves, failed, skipped, lineage, degraded,
 unclosed}`):
