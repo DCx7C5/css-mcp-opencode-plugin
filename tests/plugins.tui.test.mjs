@@ -24,7 +24,8 @@
  *    old tab's re-read index → focus the fork → stop the old session family
  *    (source + descendants, never a cycle-created id, a lineage source or a
  *    skipped subagent tab) → verified close, per
- *    tab — ignores draft tabs,
+ *    tab — keeps the strip's tab count (N in → N out), drops the old sessions
+ *    and ends focused on the pre-cycle active tab's fork — ignores draft tabs,
  *    skips a subagent child without forking or closing it, leaves the old tab
  *    open on a failed fork and continues, treats a step that throws or answers
  *    `false` as that step's failure, degrades a refused or unavailable move
@@ -278,7 +279,7 @@ test("createTuiDefinition boots startBridge({part:'tui'}) with no client before 
     cleanup()
 })
 
-test("createTuiDefinition rotates the credential on every reconnect, after the handshake", () => {
+test("createTuiDefinition rotates the credential on every reconnect, as the handshake starts", () => {
     const { context } = fakeContext({ tabs: measuredTabs })
     const boots = []
     const rotated = []
@@ -320,6 +321,26 @@ test("createTuiDefinition survives a rotation that throws synchronously", () => 
     }).setup(context)
 
     assert.doesNotThrow(() => boots[0].onReconnect())
+    assert.equal(sends.length, 1, "the tab publisher still published")
+    cleanup()
+})
+
+test("createTuiDefinition survives a rotation whose promise rejects", async () => {
+    const { context } = fakeContext({ tabs: measuredTabs })
+    const boots = []
+    const sends = []
+    const cleanup = createTuiDefinition({
+        intervalMs: 1000,
+        boot: (input) => boots.push(input),
+        register: () => {},
+        send: async (...args) => sends.push(args),
+        rotate: () => Promise.reject(new Error("adapter gone")),
+    }).setup(context)
+
+    assert.doesNotThrow(() => boots[0].onReconnect())
+    // Let the rejection settle: the hook attaches its own catch, so it must not
+    // surface as an unhandled rejection nor cost the publisher its tick.
+    await new Promise((resolve) => setImmediate(resolve))
     assert.equal(sends.length, 1, "the tab publisher still published")
     cleanup()
 })
@@ -699,6 +720,53 @@ test("tabs.fork swaps each tab onto its fork and focuses the pre-cycle active fo
         strip.list().map((tab) => tab.sessionID),
         ["ses_one_fork", "ses_two_fork"],
         "each fork tab took its old tab's slot",
+    )
+})
+
+test("tabs.fork keeps N tabs in -> N tabs out, drops the old sessions and focuses the pre-cycle active fork", async () => {
+    resetFocusedTab()
+    const calls = []
+    const strip = fakeStrip(calls, {
+        tabs: [
+            { sessionID: "ses_left", active: false },
+            { sessionID: "ses_mid", active: true },
+            { sessionID: "ses_right", active: false },
+        ],
+    })
+    const handlers = createTuiControlHandlers({
+        client: forkClient(calls, {
+            forks: { ses_left: "ses_left_fork", ses_mid: "ses_mid_fork", ses_right: "ses_right_fork" },
+        }),
+        tabs: strip,
+        data: sessionState({}),
+        log: silentLog,
+    })
+    const before = strip.list().map((tab) => tab.sessionID)
+
+    const reply = await invoke(handlers, "tabs.fork", { id: "tf37" })
+
+    const after = strip.list().map((tab) => tab.sessionID)
+    assert.equal(reply.ok, true)
+    assert.deepEqual(reply.payload.failed, [])
+    assert.deepEqual(reply.payload.unclosed, [])
+    assert.deepEqual(reply.payload.degraded, [])
+    assert.deepEqual(reply.payload.skipped, [])
+    assert.deepEqual(reply.payload.lineage, [])
+    assert.equal(before.length, 3, "the strip starts with three open tabs")
+    assert.equal(
+        after.length,
+        before.length,
+        "N tabs in -> N tabs out: a completed fork neither grows nor shrinks the strip",
+    )
+    assert.equal(new Set(after).size, after.length, "no fork tab is opened twice")
+    for (const oldID of before) {
+        assert.ok(!after.includes(oldID), `old session ${oldID} is no longer on the strip`)
+    }
+    assert.deepEqual(after, ["ses_left_fork", "ses_mid_fork", "ses_right_fork"], "each fork takes its old tab's slot")
+    assert.deepEqual(
+        calls.at(-1),
+        { method: "focus", sessionID: "ses_mid_fork" },
+        "the cycle ends focused on the fork of the tab the user was on before it started",
     )
 })
 

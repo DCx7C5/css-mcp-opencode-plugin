@@ -16,7 +16,9 @@
  * `rotateToNextCredential` is the reconnect side of the same store: the TUI
  * part calls it from the bridge's reconnect hook, so every reconnect to the
  * brain advances the active credential to the next managed slot instead of
- * retrying the key that just failed.
+ * retrying the key that just failed. After activating a slot it probes the
+ * opencode integration status and rolls forward past a slot the console plugin
+ * flagged `needs_auth`, so a dead slot is never reported as the usable one.
  *
  * The module deliberately imports no runtime-only package — `onPush` comes
  * from the shared transport — so `node --test` can drive every branch with a
@@ -345,6 +347,11 @@ async function removeCredential(client, debug) {
  * wedge the channel for the process lifetime: every later install — including
  * the brain's retry — would queue behind it and time out. Every adapter call is
  * therefore raced against one absolute deadline derived from this budget.
+ *
+ * The deadline starts when the ATTEMPT starts, not when the request arrives:
+ * time spent waiting behind another install is not charged to this one, so a
+ * retry that queued behind a hung install still gets its whole budget instead
+ * of starting with an already-expired clock.
  */
 const INSTALL_BUDGET_MS = 4000
 
@@ -408,17 +415,40 @@ async function sweepStaleCredentials(client, candidates, keepId, key, deadline) 
 }
 
 /**
- * One install at a time in this process.
+ * One credential-store mutation at a time in this process.
  *
  * The brain retries an install whose reply timed out, so two calls can overlap;
  * interleaved listings would let one call's sweep remove the credential the
  * other just created. Serialising the whole handler — guards included — makes
- * the second call see the first call's result instead of racing it. The queue
- * is module state, i.e. one per opencode process: two processes sharing one
- * credential store are not coordinated, so a sweep can only compare the keys
- * its own listing exposes.
+ * the second call see the first call's result instead of racing it. Rotation
+ * joins the same queue: a reconnect that fires during an install must wait for
+ * that install's create→activate→sweep to settle, or the two activate calls
+ * race and the last one wins while the install still replies `success`.
+ *
+ * The queue is module state, i.e. one per opencode process: two processes
+ * sharing one credential store are not coordinated, so a sweep can only compare
+ * the keys its own listing exposes.
  */
-let installQueue = Promise.resolve()
+let storeQueue = Promise.resolve()
+
+/**
+ * Run one store operation after every previously queued one.
+ *
+ * A rejected operation settles the chain instead of poisoning it, so one failed
+ * rotation never blocks the installs behind it.
+ *
+ * @template T
+ * @param {() => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+function enqueueStoreOperation(operation) {
+    const result = storeQueue.then(operation, operation)
+    storeQueue = result.then(
+        () => undefined,
+        () => undefined,
+    )
+    return result
+}
 
 /**
  * Install (or reuse) the credential for one label.
@@ -440,24 +470,30 @@ let installQueue = Promise.resolve()
  * from the local environment: `process.env[label]`. Both are treated as
  * secrets — never echoed in a reply, a log line or an error message.
  *
+ * The install budget starts when this attempt starts — at dequeue, not at
+ * enqueue — so a retry that waited behind a hung install is not handed an
+ * already-expired clock (`beforeDeadline` clamps an expired budget to 0).
+ *
  * @param {object} client
  * @param {object} body
  * @param {(message: string) => void} debug
  * @param {number} [budgetMs]
  */
 async function installCredential(client, body, debug, budgetMs = INSTALL_BUDGET_MS) {
-    const deadline = Date.now() + budgetMs
-    const runOnce = () => installCredentialOnce(client, body, debug, deadline)
-    const result = installQueue.then(runOnce, runOnce)
-    installQueue = result.then(
-        () => undefined,
-        () => undefined,
-    )
-    return result
+    return enqueueStoreOperation(() => installCredentialOnce(client, body, debug, budgetMs))
 }
 
-/** @param {object} client @param {object} body @param {(message: string) => void} debug @param {number} deadline */
-async function installCredentialOnce(client, body, debug, deadline) {
+/**
+ * One install attempt, already holding the store queue. The budget clock
+ * starts here, at the hand-over, so queue wait is never charged to the attempt.
+ *
+ * @param {object} client
+ * @param {object} body
+ * @param {(message: string) => void} debug
+ * @param {number} budgetMs
+ */
+async function installCredentialOnce(client, body, debug, budgetMs) {
+    const deadline = Date.now() + budgetMs
     const label = typeof body?.label === "string" ? body.label : ""
     const requestedIntegration =
         typeof body?.integrationID === "string" && body.integrationID ? body.integrationID : OPENCODE_INTEGRATION
@@ -571,6 +607,89 @@ function managedOrder(labels) {
 }
 
 /**
+ * How long a just-activated slot gets to be flagged `needs_auth` by the
+ * opencode console plugin before the settle window closes.
+ *
+ * The console plugin's provider-config fetch is asynchronous and the measured
+ * SignedOut flag lag after activation was ~180 ms, so a healthy reply is only
+ * trusted after this window passes.
+ */
+const ROTATION_PROBE_SETTLE_MS = 250
+
+/** How often the post-activation probe re-reads the integration status. */
+const ROTATION_PROBE_POLL_MS = 50
+
+/**
+ * The connections in an `integration.get` reply, or `null` when the reply is
+ * not an integration envelope this probe can read.
+ *
+ * @param {unknown} result
+ * @returns {unknown[] | null}
+ */
+function integrationConnections(result) {
+    const info = isObject(result) && isObject(result.data) ? result.data : result
+    if (!isObject(info) || !Array.isArray(info.connections)) return null
+    return info.connections
+}
+
+/**
+ * Check whether the just-activated credential was flagged unusable.
+ *
+ * The opencode console plugin marks the active credential's connection with
+ * `{ status: "needs_auth" }` when the provider-config fetch is refused
+ * (`SignedOut`, or SSO required) and deletes that entry after a successful
+ * fetch. The integration service merges the status map onto `integration.get`
+ * connections per credential id, so this probe reads
+ * `client.integration.get({ integrationID: "opencode" })` and inspects only the
+ * connection carrying the activated credential id — never a credential value
+ * and never another connection's status. The flag lands asynchronously after
+ * activation, so a reply without it is accepted only after the settle window;
+ * an explicit `needs_auth` ends the probe immediately.
+ *
+ * The whole probe is bounded by *deadline*. A missing `integration.get`
+ * surface, an unreadable reply or a failed probe returns `usable: true` with an
+ * `unverified` reason instead of inventing a verdict, so an adapter that cannot
+ * answer never blocks a rotation past its budget.
+ *
+ * @param {object} client
+ * @param {string} credentialID
+ * @param {number} deadline
+ * @param {number} settleMs
+ * @returns {Promise<{ usable: boolean, unverified?: string }>}
+ */
+async function probeRotatedCredential(client, credentialID, deadline, settleMs) {
+    const integration = isObject(client) ? client.integration : null
+    if (!isObject(integration) || typeof integration.get !== "function") {
+        return { usable: true, unverified: "unavailable" }
+    }
+    const settleUntil = Math.min(deadline, Date.now() + Math.max(0, settleMs))
+    for (;;) {
+        if (Date.now() >= deadline) return { usable: true, unverified: "budget" }
+        let result
+        try {
+            result = await beforeDeadline(
+                call(() => integration.get({ integrationID: OPENCODE_INTEGRATION })),
+                deadline,
+            )
+        } catch (error) {
+            return { usable: true, unverified: error?.name ?? "Error" }
+        }
+        const connections = integrationConnections(result)
+        if (connections === null) return { usable: true, unverified: "unreadable" }
+        const match = connections.find(
+            (item) => isObject(item) && item.type === "credential" && item.id === credentialID,
+        )
+        if (isObject(match) && isObject(match.status) && match.status.status === "needs_auth") {
+            return { usable: false }
+        }
+        const now = Date.now()
+        if (now >= settleUntil || now >= deadline) return { usable: true }
+        const waitMs = Math.min(ROTATION_PROBE_POLL_MS, settleUntil - now, deadline - now)
+        await new Promise((resolve) => setTimeout(resolve, Math.max(1, waitMs)))
+    }
+}
+
+/**
  * Activate the managed credential AFTER the one currently active.
  *
  * Runs on every TUI↔brain reconnect: a reconnect means the previous attempt's
@@ -582,18 +701,43 @@ function managedOrder(labels) {
  *
  * Only managed labels of the `opencode` integration are candidates, so a
  * Tavily key or an unrelated account is never switched. Nothing here reads a
- * credential value: the adapter listing supplies ids and labels only, and a
- * label is the only thing logged.
+ * credential value into a reply or a log line: the adapter listing supplies ids
+ * and labels, the stored values are comparison identities only, and a label is
+ * the only thing logged.
  *
- * Failure is contained: a listing or activation error is logged and returns
- * `null`, because a rotation that cannot run must never break the reconnect
- * that triggered it.
+ * Slots are deduped by stored key, not by label: two labels holding the same
+ * value are ONE credential (the rule `availableCredentialLabels` applies), so a
+ * rotation never re-presents the key that just failed. A label that holds more
+ * than one distinct key has a stale copy (`sweepStaleCredentials` leaves one
+ * when its removal is refused); the active row is used when there is one, and a
+ * slot it cannot tell apart is skipped with a logged reason instead of silently
+ * activating an old key.
+ *
+ * After each activation the slot is probed through `integration.get`
+ * (`probeRotatedCredential`): a slot the console plugin flagged `needs_auth`
+ * is abandoned and the next slot in rotation order is tried, each stored slot
+ * at most once, so a rotation never returns a slot known to be signed out. The
+ * probe's settle window (or a test-supplied *probeSettleMs* of `0`) is bounded
+ * by the same deadline as the listing and activations.
+ *
+ * The rotation runs on the same store queue as `credential.install`, so it can
+ * never interleave with an install's create→activate→sweep: a reconnect during
+ * an install waits for that install to settle, instead of the two activate
+ * calls racing with the later one winning while the install still replies
+ * `success`. Every leg of the attempt — listing, activations and probes —
+ * shares one `INSTALL_BUDGET_MS` deadline from the attempt start, so a rotation
+ * that wedges cannot hold the queue — and every later install — open.
+ *
+ * Failure is contained: a listing, activation or probe error is logged and
+ * either falls back explicitly or returns `null`, because a rotation that
+ * cannot run must never break the reconnect that triggered it.
  *
  * @param {object} client
  * @param {{ debug?: (message: string) => void } | null | undefined} log
- * @returns {Promise<string | null>} the label activated, or `null`
+ * @param {number} [probeSettleMs] settle window for the post-activation probe
+ * @returns {Promise<string | null>} the label activated and usable, or `null`
  */
-export async function rotateToNextCredential(client, log) {
+export async function rotateToNextCredential(client, log, probeSettleMs = ROTATION_PROBE_SETTLE_MS) {
     const debug = (message) => {
         try {
             log?.debug?.(`[tui-control] ${message}`)
@@ -601,41 +745,116 @@ export async function rotateToNextCredential(client, log) {
             // Logging may never break a rotation.
         }
     }
-    try {
-        const entries = listedEntries(await call(() => client.credential.list()))
-        const managed = entries.filter(
-            (entry) =>
-                isObject(entry) &&
-                entry.integrationID === OPENCODE_INTEGRATION &&
-                isManagedLabel(entry.label) &&
-                typeof entry.id === "string" &&
-                entry.id.length > 0,
-        )
-        if (managed.length === 0) {
-            debug("rotation: no managed credential in the store")
+    return enqueueStoreOperation(async () => {
+        try {
+            // One deadline for the whole attempt, started after the queue
+            // hand-over like an install: the listing, every activation and
+            // every probe share the same `INSTALL_BUDGET_MS` ceiling, so a
+            // wedged leg cannot hold the shared store queue open.
+            const deadline = Date.now() + INSTALL_BUDGET_MS
+            const entries = listedEntries(
+                await beforeDeadline(call(() => client.credential.list()), deadline),
+            )
+            const managed = entries.filter(
+                (entry) =>
+                    isObject(entry) &&
+                    entry.integrationID === OPENCODE_INTEGRATION &&
+                    isManagedLabel(entry.label) &&
+                    typeof entry.id === "string" &&
+                    entry.id.length > 0,
+            )
+            if (managed.length === 0) {
+                debug("rotation: no managed credential in the store")
+                return null
+            }
+
+            // Two rows are one credential when their published keys are equal.
+            // A row whose key is not published can only be told apart by its
+            // id. The values are comparison identities only: never logged,
+            // never returned.
+            const sameCredential = (left, right) => {
+                const leftKey = storedCredentialKey(left)
+                const rightKey = storedCredentialKey(right)
+                if (leftKey === null || rightKey === null) return leftKey === rightKey && left.id === right.id
+                return leftKey === rightKey
+            }
+            // One group per credential, labelled with the first name it is
+            // stored under in rotation order. A label can own several groups
+            // when it still holds a stale copy.
+            const groups = []
+            const groupFor = (entry) => groups.find((group) => sameCredential(group.entries[0], entry))
+            for (const label of managedOrder([...new Set(managed.map((entry) => entry.label))])) {
+                for (const entry of managed) {
+                    if (entry.label !== label) continue
+                    const group = groupFor(entry)
+                    if (group) group.entries.push(entry)
+                    else groups.push({ label, entries: [entry] })
+                }
+            }
+            const order = [...new Set(groups.map((group) => group.label))]
+            if (order.length < 2) {
+                debug(`rotation: only ${order[0]} is stored, nothing to switch to`)
+                return null
+            }
+            const active = managed.filter((entry) => entry.active === true)
+            // An active row may be stored under a non-representative label
+            // when two labels share its key; resolve it to the group's label
+            // so the next slot is a different credential.
+            const currentLabel =
+                active.length === 1 ? (groupFor(active[0])?.label ?? active[0].label) : null
+            const currentIndex = currentLabel === null ? -1 : order.indexOf(currentLabel)
+            // Walk the rotation order from the slot after the current one,
+            // wrapping through the current slot last: every stored slot is a
+            // candidate at most once, and a slot whose probe reports
+            // `needs_auth` is abandoned for the next one instead of being
+            // returned as if it were usable.
+            for (let offset = 1; offset <= order.length; offset += 1) {
+                const nextLabel = order[(currentIndex + offset) % order.length]
+                const targetGroups = groups.filter((group) => group.label === nextLabel)
+                let target
+                if (targetGroups.length === 1) {
+                    const rows = targetGroups[0].entries
+                    target = rows.find((entry) => entry.active === true) ?? rows[0]
+                } else {
+                    // Several distinct keys under one label: a stale copy left by a
+                    // refused sweep. Only an active row is provably the live one.
+                    const activeRows = targetGroups
+                        .flatMap((group) => group.entries)
+                        .filter((entry) => entry.active === true)
+                    if (activeRows.length !== 1) {
+                        debug(
+                            `rotation: ${nextLabel} holds ${targetGroups.length} distinct credentials `
+                                + "and none is active; skipping an ambiguous slot",
+                        )
+                        return null
+                    }
+                    target = activeRows[0]
+                }
+                if (!target) {
+                    debug(`rotation: no stored credential for ${nextLabel}`)
+                    continue
+                }
+                await beforeDeadline(
+                    call(() => client.credential.activate({ credentialID: target.id })),
+                    deadline,
+                )
+                const verdict = await probeRotatedCredential(client, target.id, deadline, probeSettleMs)
+                if (verdict.usable) {
+                    if (verdict.unverified) {
+                        debug(`rotation: probe unverified (${verdict.unverified}) for ${nextLabel}`)
+                    }
+                    debug(`rotation: activated ${nextLabel}`)
+                    return nextLabel
+                }
+                debug(`rotation: ${nextLabel} is unusable (needs_auth); trying the next slot`)
+            }
+            debug("rotation: every stored slot is unusable")
+            return null
+        } catch (error) {
+            debug(`rotation: failed (${error?.name ?? "Error"})`)
             return null
         }
-        const order = managedOrder([...new Set(managed.map((entry) => entry.label))])
-        if (order.length < 2) {
-            debug(`rotation: only ${order[0]} is stored, nothing to switch to`)
-            return null
-        }
-        const active = managed.filter((entry) => entry.active === true)
-        const currentLabel = active.length === 1 ? active[0].label : null
-        const currentIndex = currentLabel === null ? -1 : order.indexOf(currentLabel)
-        const nextLabel = order[(currentIndex + 1) % order.length]
-        const target = managed.find((entry) => entry.label === nextLabel)
-        if (!target) {
-            debug(`rotation: no stored credential for ${nextLabel}`)
-            return null
-        }
-        await call(() => client.credential.activate({ credentialID: target.id }))
-        debug(`rotation: activated ${nextLabel}`)
-        return nextLabel
-    } catch (error) {
-        debug(`rotation: failed (${error?.name ?? "Error"})`)
-        return null
-    }
+    })
 }
 
 /** @param {object} client @param {object} body */
@@ -987,119 +1206,6 @@ async function closeSessionTab(tabs, body, debug) {
 }
 
 /**
- * Fork every open tab's session and swap its tab onto the fork.
- *
- * The body is ignored — the strip is this side's state, so the brain only
- * sends `{}`. The strip is read once: the listed order is the target order,
- * `activeFrom` is the first listed tab flagged `active` with a non-empty
- * session id, and every non-empty session id is an open id. A draft tab has no
- * session and is not a target. A subagent child session is skipped and its tab
- * stays exactly where it is (never forked, never closed) and is the only entry
- * in `skipped`; a session that carries a `fork` marker is NOT a child for this
- * purpose, because an earlier fork already moved a tab onto it.
- *
- * Lineage leaves only: an open id that another open tab names as its
- * `fork.sessionID` already has its fork tab on the strip, so it is reported in
- * `lineage` and never forked, moved or closed — forking it again would build a
- * second fork beside the one it already has.
- *
- * A swap is fork → open → move → focus the fork → stop the old session family
- * → verified close, in that order, per target. The old tab's index is re-read
- * for every target, immediately before its fork, because a degraded move leaves
- * the strip in a different order than an earlier read would predict; no index
- * means the tab left the strip, so there is no fork. `tabs.open` appends the
- * fork tab without focusing, and `tabs.move(forkID, index)` re-splices it into
- * the old tab's slot. The runtime commits the opened entry asynchronously (the
- * persisted tab store writes to disk before it updates the reactive list), and
- * the adapter's `move` refuses an id the strip does not list yet, so the move
- * first waits up to `TAB_OPEN_SETTLE_MS` for the entry to appear — without that
- * wait every just-opened fork was refused (measured: 5 refusals, 0 successes
- * across two incidents). A move that is missing (`tabs.move unavailable`),
- * refused (`false`) or throwing is `degraded` — `{fromSessionID, toSessionID,
- * step: "move", error}` — and the close still runs: the fork tab stays at the
- * end of the strip instead of the old slot, but the swap is logical and the
- * pair still counts in `moves` when the close is verified. Never a second tab
- * for the same fork.
- *
- * The fork is focused before its old family is stopped: the cursor is already
- * on the surviving tab when the old session is aborted, and a refusal or throw
- * is `degraded` (`step: "focus"`) without stopping the cycle.
- *
- * The stop leg aborts the source session and every descendant whose parent
- * chain reaches it, sequentially and best-effort, from one hoisted
- * `client.session.list()` snapshot; ids this cycle created are never aborted,
- * and neither is a session whose tab the cycle deliberately keeps — a lineage
- * source or a skipped subagent tab, nor any chain through either. A missing,
- * throwing or unrecognized listing degrades every target to its source alone
- * and is reported `degraded` (`step: "sessions"`), and an absent `session.abort`
- * stops nothing and says so.
- *
- * An abort that is refused or throws is `degraded` too —
- * `{sessionID, step: "abort", error}` for each refused id — so the old session
- * is provably still running on the reply instead of only in the log. Without
- * that entry a refused abort beside a failed close reads as a close-stage
- * failure alone, and the old session keeps running while the brain classifies
- * the pair by its close entry (row 3659). A degraded entry never stops the
- * swap, so the close still runs and a landed close still counts in `moves`.
- *
- * The close is the same verified path as `tabs.close`: `close()` resolving is
- * not proof (a strip may queue the removal or answer `false` and keep the
- * tab), so the strip is polled every `TAB_CLOSE_POLL_MS` for up to
- * `TAB_CLOSE_TIMEOUT_MS`, the close is re-issued once at `TAB_CLOSE_RETRY_MS`,
- * and the id is gone the moment a re-read drops it. A measured cycle landed the
- * close just past the old 150 ms retry window, so the poll is what keeps a
- * landed close out of `step: "close"`. The whole cycle shares ONE reply
- * deadline, `FORK_REPLY_BUDGET_MS` from the cycle's first strip read: a tab
- * whose share is gone is closed once and reported through the existing `step:
- * "close"` `failed`/`unclosed` entry instead of polled, so a strip whose closes
- * never land cannot spend 3 s per tab and push the reply past the brain's
- * `_FORK_REPLY_TIMEOUT` (row 3658). `tabs.close` is the only close route —
- * the TUI plugin's `client` carries no `tui` namespace, so there is no command
- * fallback (row 2739) — and a refusal on an id the strip no longer lists is the
- * goal state.
- *
- * Focus happens once more, after the loop and after the order pass, and always
- * for the tab the user was on before the incident: its fork when that tab was
- * swapped, and the tab itself when its fork was skipped, left as a lineage
- * source or never opened. Two sources name it — the strip's `active` flag, read
- * before the cycle, and the `tabs` publisher's remembered focus
- * (:func:`noteFocusedTab`), which is the one that survives a server restart
- * handing the strip back with no active tab. A candidate the strip no longer
- * holds defers to the other; only when neither resolves is the restore
- * `degraded`, with `step: "focus"` — as is a refused or throwing focus.
- *
- * Order is restored once, after the loop: `tabs.open` appends, so a fork only
- * reaches its old slot through `tabs.move`, and every move fallback leaves it
- * at the end. The pass walks the pre-cycle order and moves only tabs that are
- * out of slot (a clean cycle issues no extra move), substituting each old id
- * for its fork where the swap completed; a refusal is `degraded` with
- * `step: "order"` and never stops the cycle.
- *
- * The three failure kinds are distinct:
- *  - `failed` — `{fromSessionID, toSessionID, step, error}` for a measured
- *    step that stopped (open/move/close always carry `toSessionID` and
- *    `step`), and `{fromSessionID, error}` only for a fork that failed or
- *    produced no id — a fork failure is not a measured step. That tab stops
- *    here.
- *  - `unclosed` — the same pair repeated for a close-stage failure only: the
- *    old tab is still open, so the brain must continue that one instead of the
- *    fork. A failed open is NOT `unclosed` — no fork tab exists to continue.
- *  - `degraded` — a step that fell back (move, focus, order) or a fact the
- *    reply must carry without stopping the swap (a refused abort, an
- *    unreadable session list), never a step that stopped a tab.
- *
- * One tab's failure never aborts the strip: the loop continues with the
- * remaining tabs. The reply always carries all six arrays — `moves`, `failed`,
- * `skipped`, `lineage`, `degraded`, `unclosed` — empty when nothing happened.
- *
- * @param {object} client
- * @param {object | null | undefined} tabs
- * @param {object | null | undefined} data
- * @param {(message: string) => void} debug
- * @param {number} [replyBudgetMs] the whole cycle's shared reply budget in ms
- *     (defaults to :data:`FORK_REPLY_BUDGET_MS`; tests shorten it)
- */
-/**
  * Put the strip back in its pre-cycle order, each old id substituted for its
  * fork where that tab's swap completed.
  *
@@ -1365,6 +1471,119 @@ async function stopSessionFamily(client, sourceID, family, debug) {
     return { stopped, refused }
 }
 
+/**
+ * Fork every open tab's session and swap its tab onto the fork.
+ *
+ * The body is ignored — the strip is this side's state, so the brain only
+ * sends `{}`. The strip is read once: the listed order is the target order,
+ * `activeFrom` is the first listed tab flagged `active` with a non-empty
+ * session id, and every non-empty session id is an open id. A draft tab has no
+ * session and is not a target. A subagent child session is skipped and its tab
+ * stays exactly where it is (never forked, never closed) and is the only entry
+ * in `skipped`; a session that carries a `fork` marker is NOT a child for this
+ * purpose, because an earlier fork already moved a tab onto it.
+ *
+ * Lineage leaves only: an open id that another open tab names as its
+ * `fork.sessionID` already has its fork tab on the strip, so it is reported in
+ * `lineage` and never forked, moved or closed — forking it again would build a
+ * second fork beside the one it already has.
+ *
+ * A swap is fork → open → move → focus the fork → stop the old session family
+ * → verified close, in that order, per target. The old tab's index is re-read
+ * for every target, immediately before its fork, because a degraded move leaves
+ * the strip in a different order than an earlier read would predict; no index
+ * means the tab left the strip, so there is no fork. `tabs.open` appends the
+ * fork tab without focusing, and `tabs.move(forkID, index)` re-splices it into
+ * the old tab's slot. The runtime commits the opened entry asynchronously (the
+ * persisted tab store writes to disk before it updates the reactive list), and
+ * the adapter's `move` refuses an id the strip does not list yet, so the move
+ * first waits up to `TAB_OPEN_SETTLE_MS` for the entry to appear — without that
+ * wait every just-opened fork was refused (measured: 5 refusals, 0 successes
+ * across two incidents). A move that is missing (`tabs.move unavailable`),
+ * refused (`false`) or throwing is `degraded` — `{fromSessionID, toSessionID,
+ * step: "move", error}` — and the close still runs: the fork tab stays at the
+ * end of the strip instead of the old slot, but the swap is logical and the
+ * pair still counts in `moves` when the close is verified. Never a second tab
+ * for the same fork.
+ *
+ * The fork is focused before its old family is stopped: the cursor is already
+ * on the surviving tab when the old session is aborted, and a refusal or throw
+ * is `degraded` (`step: "focus"`) without stopping the cycle.
+ *
+ * The stop leg aborts the source session and every descendant whose parent
+ * chain reaches it, sequentially and best-effort, from one hoisted
+ * `client.session.list()` snapshot; ids this cycle created are never aborted,
+ * and neither is a session whose tab the cycle deliberately keeps — a lineage
+ * source or a skipped subagent tab, nor any chain through either. A missing,
+ * throwing or unrecognized listing degrades every target to its source alone
+ * and is reported `degraded` (`step: "sessions"`), and an absent `session.abort`
+ * stops nothing and says so.
+ *
+ * An abort that is refused or throws is `degraded` too —
+ * `{sessionID, step: "abort", error}` for each refused id — so the old session
+ * is provably still running on the reply instead of only in the log. Without
+ * that entry a refused abort beside a failed close reads as a close-stage
+ * failure alone, and the old session keeps running while the brain classifies
+ * the pair by its close entry (row 3659). A degraded entry never stops the
+ * swap, so the close still runs and a landed close still counts in `moves`.
+ *
+ * The close is the same verified path as `tabs.close`: `close()` resolving is
+ * not proof (a strip may queue the removal or answer `false` and keep the
+ * tab), so the strip is polled every `TAB_CLOSE_POLL_MS` for up to
+ * `TAB_CLOSE_TIMEOUT_MS`, the close is re-issued once at `TAB_CLOSE_RETRY_MS`,
+ * and the id is gone the moment a re-read drops it. A measured cycle landed the
+ * close just past the old 150 ms retry window, so the poll is what keeps a
+ * landed close out of `step: "close"`. The whole cycle shares ONE reply
+ * deadline, `FORK_REPLY_BUDGET_MS` from the cycle's first strip read: a tab
+ * whose share is gone is closed once and reported through the existing `step:
+ * "close"` `failed`/`unclosed` entry instead of polled, so a strip whose closes
+ * never land cannot spend 3 s per tab and push the reply past the brain's
+ * `_FORK_REPLY_TIMEOUT` (row 3658). `tabs.close` is the only close route —
+ * the TUI plugin's `client` carries no `tui` namespace, so there is no command
+ * fallback (row 2739) — and a refusal on an id the strip no longer lists is the
+ * goal state.
+ *
+ * Focus happens once more, after the loop and after the order pass, and always
+ * for the tab the user was on before the incident: its fork when that tab was
+ * swapped, and the tab itself when its fork was skipped, left as a lineage
+ * source or never opened. Two sources name it — the strip's `active` flag, read
+ * before the cycle, and the `tabs` publisher's remembered focus
+ * (:func:`noteFocusedTab`), which is the one that survives a server restart
+ * handing the strip back with no active tab. A candidate the strip no longer
+ * holds defers to the other; only when neither resolves is the restore
+ * `degraded`, with `step: "focus"` — as is a refused or throwing focus.
+ *
+ * Order is restored once, after the loop: `tabs.open` appends, so a fork only
+ * reaches its old slot through `tabs.move`, and every move fallback leaves it
+ * at the end. The pass walks the pre-cycle order and moves only tabs that are
+ * out of slot (a clean cycle issues no extra move), substituting each old id
+ * for its fork where the swap completed; a refusal is `degraded` with
+ * `step: "order"` and never stops the cycle.
+ *
+ * The three failure kinds are distinct:
+ *  - `failed` — `{fromSessionID, toSessionID, step, error}` for a measured
+ *    step that stopped (open/move/close always carry `toSessionID` and
+ *    `step`), and `{fromSessionID, error}` only for a fork that failed or
+ *    produced no id — a fork failure is not a measured step. That tab stops
+ *    here.
+ *  - `unclosed` — the same pair repeated for a close-stage failure only: the
+ *    old tab is still open, so the brain must continue that one instead of the
+ *    fork. A failed open is NOT `unclosed` — no fork tab exists to continue.
+ *  - `degraded` — a step that fell back (move, focus, order) or a fact the
+ *    reply must carry without stopping the swap (a refused abort, an
+ *    unreadable session list), never a step that stopped a tab.
+ *
+ * One tab's failure never aborts the strip: the loop continues with the
+ * remaining tabs. The reply always carries all six arrays — `moves`, `failed`,
+ * `skipped`, `lineage`, `degraded`, `unclosed` — empty when nothing happened.
+ *
+ * @param {object} client
+ * @param {object | null | undefined} tabs
+ * @param {object | null | undefined} data
+ * @param {(message: string) => void} debug
+ * @param {number} [replyBudgetMs] the whole cycle's shared reply budget in ms
+ *     (defaults to :data:`FORK_REPLY_BUDGET_MS`; tests shorten it)
+ */
 async function forkTabs(client, tabs, data, debug, replyBudgetMs = FORK_REPLY_BUDGET_MS) {
     let list
     try {

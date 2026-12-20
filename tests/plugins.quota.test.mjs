@@ -55,7 +55,10 @@ function fakeClient({
     removeError,
     forkError,
     promptError,
+    needsAuthIDs = [],
+    integrationError,
     listHangsOnce = false,
+    listDelayMs = 0,
 } = {}) {
     const calls = []
     let listCalls = 0
@@ -63,12 +66,17 @@ function fakeClient({
     // a row can assert what the store looks like afterwards and not only which
     // calls were issued. `activate` models the adapter's exclusivity contract.
     const store = entries.map((item) => ({ ...item }))
+    const needsAuth = new Set(needsAuthIDs)
     const client = {
         credential: {
             list: async () => {
                 calls.push({ method: "list" })
                 listCalls += 1
                 if (listHangsOnce && listCalls === 1) return new Promise(() => {})
+                // Optional latency models a real adapter IPC round-trip: an
+                // already-expired budget must lose against it, while a fresh
+                // one must not.
+                if (listDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, listDelayMs))
                 if (listError) throw listError
                 return { data: store.map((item) => ({ ...item })) }
             },
@@ -103,6 +111,34 @@ function fakeClient({
                 const index = store.findIndex((item) => item.id === input.credentialID)
                 if (index >= 0) store.splice(index, 1)
                 return { ok: true }
+            },
+        },
+        integration: {
+            get: async (input) => {
+                calls.push({ method: "integration.get", input })
+                if (integrationError) throw integrationError
+                return {
+                    data: {
+                        id: input?.integrationID ?? "opencode",
+                        name: "OpenCode",
+                        methods: [],
+                        connections: store
+                            .filter((item) => item.integrationID === "opencode")
+                            .map((item) => ({
+                                type: "credential",
+                                id: item.id,
+                                label: item.label,
+                                ...(needsAuth.has(item.id)
+                                    ? {
+                                        status: {
+                                            status: "needs_auth",
+                                            message: "Reconnect OpenCode Console to continue.",
+                                        },
+                                    }
+                                    : {}),
+                            })),
+                    },
+                }
             },
         },
         session: {
@@ -839,27 +875,33 @@ test("registerTuiControl registers all six channels on the shared onPush registr
 test("credential.install: a hung adapter call is bounded and does not wedge the queue", async (t) => {
     // The brain waits 5 s for a reply, and installs are serialised, so one
     // adapter call that never settles would block every later install for the
-    // life of the process. The budget must cut the first install loose and
-    // leave the second one free to run.
+    // life of the process. Both installs are issued before either is awaited,
+    // so the second really does queue behind the hung first one. The first
+    // attempt burns its budget on the hung list; the second must then run on a
+    // FRESH budget — a deadline computed at enqueue time would already have
+    // expired while it waited, and the list latency (a real IPC round-trip,
+    // modelled by `listDelayMs`) would lose to that stale timer.
     setEnv(t, KEY, "env-secret-value")
-    const { handlers, calls, lines } = build({ installBudgetMs: 25, listHangsOnce: true })
+    const { handlers, calls, lines } = build({ installBudgetMs: 25, listHangsOnce: true, listDelayMs: 5 })
 
-    const first = await run(handlers, "credential.install", {
+    const firstRun = run(handlers, "credential.install", {
         id: "i3a",
         label: KEY,
         integrationID: "opencode",
         value: "wire-one",
     })
-    assert.equal(first.ok, false)
-    assert.equal(first.payload.error.code, "call_failed")
-    assert.match(first.payload.error.message, /install budget/)
-
-    const second = await run(handlers, "credential.install", {
+    const secondRun = run(handlers, "credential.install", {
         id: "i3b",
         label: KEY,
         integrationID: "opencode",
         value: "wire-two",
     })
+    const [first, second] = await Promise.all([firstRun, secondRun])
+
+    assert.equal(first.ok, false)
+    assert.equal(first.payload.error.code, "call_failed")
+    assert.match(first.payload.error.message, /install budget/)
+
     assert.equal(second.ok, true, "the second install must not queue behind the hung one")
     assert.deepEqual(second.payload.credential, { id: "cred_new", label: KEY })
     assert.deepEqual(names(calls), ["list", "list", "create", "activate"])
@@ -867,55 +909,190 @@ test("credential.install: a hung adapter call is bounded and does not wedge the 
     assertClean(second, lines, ["wire-one", "wire-two"])
 })
 
+test("rotateToNextCredential waits for an in-flight install instead of racing its activate", async () => {
+    // An install holds the store queue across create→activate→sweep. A
+    // reconnect during that window must not list/activate concurrently: the two
+    // activates would race and the later one would win while the install still
+    // replied `success`.
+    const store = [
+        entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "one" } }),
+        entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "two" } }),
+    ]
+    let releaseInstallList
+    const installGate = new Promise((resolve) => {
+        releaseInstallList = resolve
+    })
+    let listCalls = 0
+    const calls = []
+    const client = {
+        credential: {
+            list: async () => {
+                listCalls += 1
+                calls.push({ method: "list" })
+                if (listCalls === 1) await installGate
+                return { data: store.map((item) => ({ ...item })) }
+            },
+            create: async () => {
+                calls.push({ method: "create" })
+                return { data: { id: "cred_new" } }
+            },
+            activate: async (input) => {
+                calls.push({ method: "activate", input })
+                for (const item of store) item.active = item.id === input.credentialID
+                return { ok: true }
+            },
+            remove: async (input) => {
+                calls.push({ method: "remove", input })
+                return { ok: true }
+            },
+        },
+    }
+    const { lines, log } = fakeLog()
+    const handlers = createTuiControlHandlers({ client, log })
+
+    const install = run(handlers, "credential.install", {
+        id: "q1",
+        label: KEY,
+        integrationID: "opencode",
+        value: "one",
+    })
+    const rotation = rotateToNextCredential(client, log)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    assert.deepEqual(
+        names(calls),
+        ["list"],
+        "the rotation must not touch the store while the install holds it",
+    )
+
+    releaseInstallList()
+    const [installReply, label] = await Promise.all([install, rotation])
+
+    assert.equal(installReply.ok, true)
+    assert.equal(label, KEY_1)
+    assert.deepEqual(names(calls), ["list", "activate", "list", "activate"])
+    assertClean(installReply, lines, ["one", "two"])
+})
+
 // ── rotation: the next managed slot on every reconnect ────────────────
 
 test("rotateToNextCredential activates the slot after the active one", async () => {
-    const { client, calls } = fakeClient({
+    const { client, calls, store } = fakeClient({
         entries: [
-            entry({ id: "cred_0", label: KEY, active: true }),
-            entry({ id: "cred_1", label: KEY_1, active: false }),
-            entry({ id: "cred_2", label: "OPENCODE_API_KEY_2", active: false }),
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+            entry({
+                id: "cred_2",
+                label: "OPENCODE_API_KEY_2",
+                active: false,
+                value: { type: "key", key: "secret-c" },
+            }),
         ],
     })
 
-    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY_1)
-    assert.deepEqual(names(calls), ["list", "activate"])
+    assert.equal(await rotateToNextCredential(client, fakeLog().log, 0), KEY_1)
+    assert.deepEqual(names(calls), ["list", "activate", "integration.get"])
     assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
+    // The store, not only the call log: an activation that forgot to
+    // deactivate the previous slot would leave two active credentials behind
+    // while the call sequence still looked right.
+    assert.equal(store.find((item) => item.id === "cred_0").active, false, "the old slot is deactivated")
+    assert.equal(store.find((item) => item.id === "cred_1").active, true, "the next slot is the live one")
 })
 
 test("rotateToNextCredential wraps from the last slot back to the first", async () => {
     const { client, calls } = fakeClient({
         entries: [
-            entry({ id: "cred_0", label: KEY, active: false }),
-            entry({ id: "cred_1", label: KEY_1, active: false }),
-            entry({ id: "cred_2", label: "OPENCODE_API_KEY_2", active: true }),
+            entry({ id: "cred_0", label: KEY, active: false, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+            entry({
+                id: "cred_2",
+                label: "OPENCODE_API_KEY_2",
+                active: true,
+                value: { type: "key", key: "secret-c" },
+            }),
         ],
     })
 
-    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY)
+    assert.equal(await rotateToNextCredential(client, fakeLog().log, 0), KEY)
     assert.deepEqual(calls[1].input, { credentialID: "cred_0" })
 })
 
 test("rotateToNextCredential starts at the first slot when nothing managed is active", async () => {
     const { client, calls } = fakeClient({
-        entries: [entry({ id: "cred_1", label: KEY_1 }), entry({ id: "cred_0", label: KEY })],
+        entries: [
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+            entry({ id: "cred_0", label: KEY, active: false, value: { type: "key", key: "secret-a" } }),
+        ],
     })
 
-    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY)
+    assert.equal(await rotateToNextCredential(client, fakeLog().log, 0), KEY)
     assert.deepEqual(calls[1].input, { credentialID: "cred_0" })
+})
+
+test("rotateToNextCredential treats two labels holding one key as one credential", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-zero" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-zero" } }),
+            entry({
+                id: "cred_2",
+                label: "OPENCODE_API_KEY_2",
+                active: false,
+                value: { type: "key", key: "secret-two" },
+            }),
+        ],
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(
+        await rotateToNextCredential(client, log, 0),
+        "OPENCODE_API_KEY_2",
+        "the shared key is one slot, so the next slot is the other account",
+    )
+    assert.deepEqual(names(calls), ["list", "activate", "integration.get"])
+    assert.deepEqual(calls[1].input, { credentialID: "cred_2" })
+    assertClean({}, lines, ["secret-zero", "secret-two"])
+})
+
+test("rotateToNextCredential skips a target label holding a stale copy it cannot tell apart", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-zero" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-one" } }),
+            entry({ id: "cred_2", label: KEY_1, active: false, value: { type: "key", key: "secret-stale" } }),
+        ],
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log), null, "a stale copy is never activated")
+    assert.deepEqual(names(calls), ["list"], "no activate is issued for an ambiguous slot")
+    assert.ok(lines.some((line) => line.includes("ambiguous")), "the skipped slot is logged")
+    assertClean({}, lines, ["secret-zero", "secret-one", "secret-stale"])
 })
 
 test("rotateToNextCredential ignores another integration and an unmanaged label", async () => {
     const { client, calls } = fakeClient({
         entries: [
-            entry({ id: "cred_tav", label: "Tavily", integrationID: "tavily", active: true }),
-            entry({ id: "cred_x", label: "OPENCODE_API_KEY_BACKUP", active: true }),
-            entry({ id: "cred_0", label: KEY, active: true }),
-            entry({ id: "cred_1", label: KEY_1, active: false }),
+            entry({
+                id: "cred_tav",
+                label: "Tavily",
+                integrationID: "tavily",
+                active: true,
+                value: { type: "key", key: "tavily-secret" },
+            }),
+            entry({
+                id: "cred_x",
+                label: "OPENCODE_API_KEY_BACKUP",
+                active: true,
+                value: { type: "key", key: "backup-secret" },
+            }),
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
         ],
     })
 
-    assert.equal(await rotateToNextCredential(client, fakeLog().log), KEY_1)
+    assert.equal(await rotateToNextCredential(client, fakeLog().log, 0), KEY_1)
     assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
 })
 
@@ -934,7 +1111,10 @@ test("rotateToNextCredential never throws on a listing or activation failure", a
     assertClean({}, lines, ["stored-secret-value"])
 
     const refused = fakeClient({
-        entries: [entry({ id: "cred_0", label: KEY, active: true }), entry({ id: "cred_1", label: KEY_1 })],
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, value: { type: "key", key: "secret-b" } }),
+        ],
         activateError: new Error("activation refused"),
     })
     assert.equal(await rotateToNextCredential(refused.client, log), null)
@@ -950,7 +1130,138 @@ test("rotateToNextCredential logs the label only, never a key", async () => {
     })
     const { lines, log } = fakeLog()
 
-    assert.equal(await rotateToNextCredential(client, log), KEY_1)
+    assert.equal(await rotateToNextCredential(client, log, 0), KEY_1)
     assert.ok(lines.some((line) => line.includes(KEY_1)))
     assertClean({}, lines, ["secret-zero", "secret-one"])
+})
+
+test("rotateToNextCredential rolls forward past a dead base slot after wrap", async () => {
+    const { client, calls, store } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: false, value: { type: "key", key: "secret-base" } }),
+            entry({ id: "cred_1", label: KEY_1, active: true, value: { type: "key", key: "secret-one" } }),
+        ],
+        needsAuthIDs: ["cred_0"],
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log, 0), KEY_1, "the dead base slot is skipped")
+    assert.deepEqual(names(calls), [
+        "list",
+        "activate",
+        "integration.get",
+        "activate",
+        "integration.get",
+    ])
+    assert.deepEqual(calls[1].input, { credentialID: "cred_0" }, "the base slot is tried first after wrap")
+    assert.deepEqual(calls[2].input, { integrationID: "opencode" })
+    assert.deepEqual(calls[3].input, { credentialID: "cred_1" }, "the next slot is activated after needs_auth")
+    assert.equal(store.find((item) => item.id === "cred_0").active, false)
+    assert.equal(store.find((item) => item.id === "cred_1").active, true)
+    assert.ok(lines.some((line) => line.includes(KEY)), "the rejected slot is logged")
+    assert.ok(lines.some((line) => line.includes("needs_auth")), "the probe reason is logged")
+    assertClean({}, lines, ["secret-base", "secret-one"])
+})
+
+test("rotateToNextCredential returns null when every slot is signed out", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+            entry({
+                id: "cred_2",
+                label: "OPENCODE_API_KEY_2",
+                active: false,
+                value: { type: "key", key: "secret-c" },
+            }),
+        ],
+        needsAuthIDs: ["cred_0", "cred_1", "cred_2"],
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log, 0), null, "no slot is usable")
+    assert.deepEqual(
+        names(calls),
+        [
+            "list",
+            "activate",
+            "integration.get",
+            "activate",
+            "integration.get",
+            "activate",
+            "integration.get",
+        ],
+        "each stored slot is activated and probed exactly once",
+    )
+    assert.ok(lines.some((line) => line.includes("every stored slot")), "the exhausted rotation is logged")
+    assertClean({}, lines, ["secret-a", "secret-b", "secret-c"])
+})
+
+test("rotateToNextCredential returns null when activation fails", async () => {
+    const { client, calls } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+        ],
+        activateError: new Error("activation refused for secret-b"),
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log, 0), null)
+    assert.deepEqual(names(calls), ["list", "activate"], "no probe runs after a refused activation")
+    assert.ok(lines.some((line) => line.includes("rotation: failed")), "the failure is logged")
+    assertClean({}, lines, ["secret-a", "secret-b"])
+})
+
+test("rotateToNextCredential logs only labels while rolling forward", async () => {
+    const { client } = fakeClient({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+            entry({
+                id: "cred_2",
+                label: "OPENCODE_API_KEY_2",
+                active: false,
+                value: { type: "key", key: "secret-c" },
+            }),
+        ],
+        needsAuthIDs: ["cred_1"],
+    })
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log, 0), "OPENCODE_API_KEY_2")
+    const text = lines.join("\n")
+    assert.ok(text.includes(KEY_1), "the rejected slot label is logged")
+    assert.ok(text.includes("OPENCODE_API_KEY_2"), "the accepted slot label is logged")
+    assertClean({}, lines, ["secret-a", "secret-b", "secret-c"])
+})
+
+test("rotateToNextCredential falls back explicitly when the probe is unavailable", async () => {
+    const calls = []
+    const client = {
+        credential: {
+            list: async () => {
+                calls.push({ method: "list" })
+                return {
+                    data: [
+                        entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+                        entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+                    ],
+                }
+            },
+            activate: async (input) => {
+                calls.push({ method: "activate", input })
+                return { ok: true }
+            },
+        },
+    }
+    const { lines, log } = fakeLog()
+
+    assert.equal(await rotateToNextCredential(client, log, 0), KEY_1)
+    assert.deepEqual(names(calls), ["list", "activate"], "no probe call is invented")
+    assert.ok(
+        lines.some((line) => line.includes("probe unverified (unavailable)")),
+        "the fallback is logged",
+    )
+    assertClean({}, lines, ["secret-a", "secret-b"])
 })

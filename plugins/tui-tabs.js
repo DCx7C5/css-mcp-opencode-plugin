@@ -182,12 +182,15 @@ export function createTuiDefinition({
         setup(context) {
             const log = context?.log
             try {
-                // Every successful (re)connect to the brain advances the active
-                // credential to the next managed slot: a reconnect means the key
-                // the previous attempt used is the one that just failed. The
-                // rotation is contained on both sides (the hook swallows a throw,
-                // the rotation returns null instead of rejecting), so a store it
-                // cannot read never costs the TUI its bridge or its tab strip.
+                // Every (re)connect to the brain advances the active credential
+                // to the next managed slot: a reconnect means the key the
+                // previous attempt used is the one that just failed. The hook
+                // fires as the connect event runs — the handshake is started,
+                // not awaited — so rotation never delays the bridge on a slow
+                // brain. The rotation is contained on both sides (the hook
+                // swallows a throw and a rejection, the rotation returns null
+                // instead of rejecting), so a store it cannot read never costs
+                // the TUI its bridge or its tab strip.
                 boot({
                     part: "tui",
                     onReconnect: () => {

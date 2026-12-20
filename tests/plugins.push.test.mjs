@@ -375,4 +375,19 @@ test("a rejected handler is logged and never escapes into the pool", async () =>
     )
 })
 
+test("startBridge composes pool.onConnect instead of overwriting a previous hook", async () => {
+    // Only the TUI part passes `onReconnect`; a second startBridge in the same
+    // process must not silently disable the first one's hook (that would drop
+    // rotation). Two successive calls install two hooks; one reconnect must run
+    // both, in the order they were installed.
+    const seen = []
+    h.mod.startBridge({ client: {}, part: "server", onReconnect: () => seen.push("first") })
+    h.mod.startBridge({ client: {}, part: "server", onReconnect: () => seen.push("second") })
+
+    h.sockets.at(-1)?.destroy()
+    await wait(800)
+
+    assert.deepEqual(seen, ["first", "second"], "both hooks run on one reconnect")
+})
+
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }))

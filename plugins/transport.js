@@ -15,7 +15,8 @@
  * Lifecycle note (IDE → opencode → MCP/ACP server): the plugin loads before
  * the Python process that serves the socket exists. The pool reconnects with
  * exponential backoff forever and re-runs the bootstrap handshake on every
- * successful connect (`pool.onConnect = startBootstrap`), so when the Python
+ * successful connect (the composed `pool.onConnect` hook runs `startBootstrap`),
+ * so when the Python
  * process (which may be the MCP stdio server — see README) finally creates
  * the socket, the bridge connects and takes over authority live. No restart.
  *
@@ -1186,6 +1187,15 @@ class SocketPool {
         this.#onConnect = cb
     }
 
+    /**
+     * The currently installed connect hook. `startBridge` reads this to compose
+     * its hook with the one a previous call installed, instead of dropping it.
+     * @returns {(() => void) | null}
+     */
+    get onConnect() {
+        return this.#onConnect
+    }
+
     /** Ensure we have a live connection.  No-op if already connected or connecting. */
     #ensureConnected() {
         if (this.#closed) return
@@ -1663,10 +1673,23 @@ export function startBridge(input) {
     // `onReconnect` rides the same hook, so a caller can react to a reconnect
     // without owning the pool: the TUI part rotates the active credential here,
     // because a reconnect means the key the last attempt used is the one that
-    // failed. It runs AFTER the handshake (the brain's capabilities are already
-    // known) and its failure is swallowed — a rotation that cannot run must
-    // never cost the bridge its connection.
+    // failed. It runs after the handshake is STARTED — `startBootstrap()` is
+    // fire-and-forget, so its reply is not awaited, and rotation is never
+    // delayed by a slow brain — and its failure is swallowed: a rotation that
+    // cannot run must never cost the bridge its connection.
+    //
+    // `pool.onConnect` is a single slot, and `startBridge` runs once per plugin
+    // part, so the hook is COMPOSED with whatever a previous call installed
+    // rather than overwritten: an overwrite would silently drop an earlier
+    // caller's hook (a second `startBridge` in the TUI process would disable
+    // rotation). A previous hook's failure is contained the same way.
+    const previousOnConnect = pool.onConnect
     pool.onConnect = () => {
+        try {
+            previousOnConnect?.()
+        } catch (error) {
+            log.warn(`previous reconnect hook failed: ${error?.name ?? "Error"}`)
+        }
         startBootstrap()
         try {
             input?.onReconnect?.()
