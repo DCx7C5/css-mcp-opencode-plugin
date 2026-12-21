@@ -7,7 +7,7 @@
  * self-discovery `credential.remove` contract (the request body is empty and
  * the ACTIVE entry picks the target), the create-then-activate order,
  * idempotent install (same key reuses, a stale key is replaced), activate failures, the
- * fork/prompt mappings, call_failed wrapping, the five-channel registration
+ * fork/prompt mappings, call_failed wrapping, the eight-channel registration
  * (including `tabs.fork`, whose strip semantics live in `plugins.tui.test.mjs`
  * next to the definition that boots it), and the one invariant that spans all
  * of them: no credential key and no `CredentialEntry.value` may appear in a
@@ -775,6 +775,99 @@ test("credential.install: a rejected create is call_failed and scrubs the enviro
     assertClean(reply, lines, ["env-secret-value"])
 })
 
+test("credential.list: replies only id/label/integrationID/active and never a stored value", async () => {
+    const { handlers, calls, lines } = build({
+        entries: [
+            entry({ id: "cred_1", label: KEY, active: true, value: { type: "key", key: "secret-one" } }),
+            entry({
+                id: "cred_2",
+                integrationID: "anthropic",
+                label: "ANTHROPIC_API_KEY",
+                active: false,
+                value: { type: "key", key: "secret-two" },
+            }),
+        ],
+    })
+
+    const reply = await run(handlers, "credential.list", { id: "l1" })
+    assert.deepEqual(reply, {
+        id: "l1",
+        ok: true,
+        payload: {
+            credentials: [
+                { id: "cred_1", label: KEY, integrationID: "opencode", active: true },
+                { id: "cred_2", label: "ANTHROPIC_API_KEY", integrationID: "anthropic", active: false },
+            ],
+        },
+    })
+    assert.deepEqual(names(calls), ["list"])
+    const text = JSON.stringify(reply)
+    assert.ok(!text.includes('"value"') && !text.includes('"key"'), "no value/key field rides the reply")
+    assertClean(reply, lines, ["secret-one", "secret-two", "stored-secret-value"])
+})
+
+test("credential.list: a rejected list is call_failed with a fixed message and never echoes the adapter", async (t) => {
+    // The TUI process may hold none of the managed keys: no environment scrub
+    // set exists, so the channel answers a fixed message carrying no adapter
+    // text at all.
+    managedEnv(t, {})
+    const { handlers, calls, lines } = build({ listError: new Error("list refused key=raw-adapter-secret") })
+
+    const reply = await run(handlers, "credential.list", { id: "l2" })
+    assert.deepEqual(reply, {
+        id: "l2",
+        ok: false,
+        payload: { error: { code: "call_failed", message: "credential listing failed" } },
+    })
+    assert.deepEqual(names(calls), ["list"])
+    assert.ok(!JSON.stringify(reply).includes("raw-adapter-secret"), "no adapter message is forwarded")
+    assertClean(reply, lines, ["raw-adapter-secret", "env-secret-value"])
+})
+
+test("credential.rotate: activates the slot after the active one and replies its label", async () => {
+    const { handlers, calls, lines } = build({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+        ],
+    })
+
+    const reply = await run(handlers, "credential.rotate", { id: "rot1" })
+    assert.deepEqual(reply, { id: "rot1", ok: true, payload: { label: KEY_1 } })
+    assert.equal(calls[0].method, "list")
+    assert.deepEqual(calls[1], { method: "activate", input: { credentialID: "cred_1" } })
+    assertClean(reply, lines, ["secret-a", "secret-b"])
+})
+
+test("credential.rotate: fewer than two managed slots replies no_rotation and touches nothing", async () => {
+    for (const entries of [[], [entry({ id: "cred_0", active: true })]]) {
+        const { handlers, calls, lines } = build({ entries })
+        const reply = await run(handlers, "credential.rotate", { id: "rot2" })
+        assert.deepEqual(reply, { id: "rot2", ok: false, payload: { error: { code: "no_rotation" } } })
+        assert.deepEqual(names(calls), ["list"], "no activate may run")
+        assertClean(reply, lines, ["stored-secret-value"])
+    }
+})
+
+test("credential.rotate: every slot signed out replies rotation_exhausted after the activations", async () => {
+    const { handlers, calls, lines } = build({
+        entries: [
+            entry({ id: "cred_0", label: KEY, active: true, value: { type: "key", key: "secret-a" } }),
+            entry({ id: "cred_1", label: KEY_1, active: false, value: { type: "key", key: "secret-b" } }),
+        ],
+        needsAuthIDs: ["cred_0", "cred_1"],
+    })
+
+    const reply = await run(handlers, "credential.rotate", { id: "rot3" })
+    assert.deepEqual(reply, { id: "rot3", ok: false, payload: { error: { code: "rotation_exhausted" } } })
+    assert.deepEqual(
+        calls.filter((call) => call.method === "activate").map((call) => call.input.credentialID),
+        ["cred_1", "cred_0"],
+        "each slot really was activated, so the reply must not claim nothing was touched",
+    )
+    assertClean(reply, lines, ["secret-a", "secret-b"])
+})
+
 test("session.fork: maps the fork id and forwards before only when present", async () => {
     const { handlers, calls, lines } = build({ forkResult: { data: { id: "ses_fork" } } })
 
@@ -856,14 +949,16 @@ test("an ordinary adapter message is passed through unchanged on both scrub path
     assert.equal(forkReply.payload.error.message, "fork unavailable")
 })
 
-test("registerTuiControl registers all six channels on the shared onPush registry", () => {
+test("registerTuiControl registers all eight channels on the shared onPush registry", () => {
     const { client } = fakeClient()
     const { log } = fakeLog()
     const handlers = registerTuiControl({ client, tabs: {}, data: {}, log })
 
     assert.deepEqual(Object.keys(handlers).sort(), [
         "credential.install",
+        "credential.list",
         "credential.remove",
+        "credential.rotate",
         "session.fork",
         "session.prompt",
         "tabs.close",

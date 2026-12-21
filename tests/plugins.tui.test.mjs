@@ -17,9 +17,11 @@
  *  - a rejecting transport or a throwing strip never escapes setup or a
  *    handler;
  *  - `createTuiDefinition` boots `startBridge({part:"tui"})` with NO client and
- *    before the first publish, then registers the control channels with the
- *    context's own client/strip/state bus/logger, then publishes; a throwing
- *    boot step still leaves a working publisher;
+ *    NO reconnect hook (a connect never rotates the credential) and before the
+ *    first publish, then registers the control channels with the
+ *    context's own client/strip/state bus/logger, then publishes; neither
+ *    setup nor a reconnect touches the credential store; a throwing boot
+ *    step still leaves a working publisher;
  *  - `tabs.fork` swaps every open tab onto a fork — fork → open → move into the
  *    old tab's re-read index → focus the fork → stop the old session family
  *    (source + descendants, never a cycle-created id, a lineage source or a
@@ -270,7 +272,7 @@ test("createTuiDefinition boots startBridge({part:'tui'}) with no client before 
 
     assert.equal(boots.length, 1, "startBridge is booted exactly once")
     assert.equal(boots[0].part, "tui")
-    assert.equal(typeof boots[0].onReconnect, "function", "the reconnect hook rides the boot input")
+    assert.equal(Object.hasOwn(boots[0], "onReconnect"), false, "no reconnect hook rides the boot input")
     assert.equal(Object.hasOwn(boots[0], "client"), false, "the TUI part must install no client")
     assert.equal(registrations.length, 1, "the control channels are registered once")
     assert.deepEqual(order, ["startBridge", "registerTuiControl", "publish"])
@@ -279,35 +281,10 @@ test("createTuiDefinition boots startBridge({part:'tui'}) with no client before 
     cleanup()
 })
 
-test("createTuiDefinition rotates the credential on every reconnect, as the handshake starts", () => {
+test("createTuiDefinition does not rotate the credential on connect", async () => {
     const { context } = fakeContext({ tabs: measuredTabs })
-    const boots = []
-    const rotated = []
-    const definition = createTuiDefinition({
-        intervalMs: 1000,
-        boot: (input) => boots.push(input),
-        register: () => {},
-        send: async () => {},
-        rotate: async (client, log) => {
-            rotated.push({ client, log })
-            return "OPENCODE_API_KEY_1"
-        },
-    })
-
-    const cleanup = definition.setup(context)
-    assert.equal(rotated.length, 0, "the hook must not fire before a connect")
-
-    boots[0].onReconnect()
-    boots[0].onReconnect()
-
-    assert.equal(rotated.length, 2, "every reconnect rotates")
-    assert.equal(rotated[0].client, context.client, "the rotation uses the TUI context's client")
-    assert.equal(rotated[0].log, context.log)
-    cleanup()
-})
-
-test("createTuiDefinition survives a rotation that throws synchronously", () => {
-    const { context } = fakeContext({ tabs: measuredTabs })
+    const calls = []
+    context.client = credentialRecordingClient(calls)
     const boots = []
     const sends = []
     const cleanup = createTuiDefinition({
@@ -315,35 +292,68 @@ test("createTuiDefinition survives a rotation that throws synchronously", () => 
         boot: (input) => boots.push(input),
         register: () => {},
         send: async (...args) => sends.push(args),
-        rotate: () => {
-            throw new Error("adapter gone")
-        },
     }).setup(context)
 
-    assert.doesNotThrow(() => boots[0].onReconnect())
-    assert.equal(sends.length, 1, "the tab publisher still published")
-    cleanup()
-})
-
-test("createTuiDefinition survives a rotation whose promise rejects", async () => {
-    const { context } = fakeContext({ tabs: measuredTabs })
-    const boots = []
-    const sends = []
-    const cleanup = createTuiDefinition({
-        intervalMs: 1000,
-        boot: (input) => boots.push(input),
-        register: () => {},
-        send: async (...args) => sends.push(args),
-        rotate: () => Promise.reject(new Error("adapter gone")),
-    }).setup(context)
-
-    assert.doesNotThrow(() => boots[0].onReconnect())
-    // Let the rejection settle: the hook attaches its own catch, so it must not
-    // surface as an unhandled rejection nor cost the publisher its tick.
+    assert.equal(boots.length, 1)
+    assert.deepEqual(boots[0], { part: "tui" }, "the TUI part passes no reconnect hook and no client")
     await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [], "setup must not list or activate any credential")
     assert.equal(sends.length, 1, "the tab publisher still published")
     cleanup()
 })
+
+test("a reconnect fired through the boot seam never touches the credential store", async () => {
+    const { context } = fakeContext({ tabs: measuredTabs })
+    const calls = []
+    context.client = credentialRecordingClient(calls)
+    const boots = []
+    const sends = []
+    const cleanup = createTuiDefinition({
+        intervalMs: 1000,
+        boot: (input) => boots.push(input),
+        register: () => {},
+        send: async (...args) => sends.push(args),
+    }).setup(context)
+
+    // What transport.js's pool.onConnect does with the boot input: the TUI
+    // part passed no hook, so a reconnect invokes none and leaves the store
+    // alone.
+    assert.equal(boots.length, 1, "startBridge is booted exactly once")
+    for (let tick = 0; tick < 2; tick += 1) {
+        boots[0]?.onReconnect?.()
+    }
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [], "a reconnect must not list or activate any credential")
+    assert.equal(sends.length, 1, "the tab publisher still published")
+    cleanup()
+})
+
+/**
+ * A client whose credential store records every call; no rotation test may see
+ * a list, activate, create or remove.
+ */
+function credentialRecordingClient(calls) {
+    return {
+        credential: {
+            list: async () => {
+                calls.push({ method: "list" })
+                return { data: [] }
+            },
+            activate: async (input) => {
+                calls.push({ method: "activate", input })
+                return { ok: true }
+            },
+            create: async (input) => {
+                calls.push({ method: "create", input })
+                return { data: { id: "cred_new" } }
+            },
+            remove: async (input) => {
+                calls.push({ method: "remove", input })
+                return { ok: true }
+            },
+        },
+    }
+}
 
 test("createTuiDefinition hands the context's own client, strip, state bus and logger to the controls", () => {    const tabs = { enabled: () => true, list: () => measuredTabs }
     const client = { session: {} }

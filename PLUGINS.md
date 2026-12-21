@@ -280,33 +280,47 @@ object is already in the JS process); all action logic stays in Python. This is
 distinct from `plugin-events.js`: events are fire-and-forget observation, a
 signal is a rare action request.
 
-Detection is **structured only** — the typed error's `error.type` **and**
-`error.status`, never a substring of event text. Assistant text
-(`session.text.ended`), toasts (`tui.toast.show`), user prompts and injected
-context can quote the error sentence verbatim; a text match would fire a
-reconnect on the client frontend's own words.
+Detection is **structured only** — the typed error's `error.type` plus, when
+the entry declares them, `error.status` and/or `error.message` prefix, never a
+substring of event text. Assistant text (`session.text.ended`), toasts
+(`tui.toast.show`), user prompts and injected context can quote the error
+sentence verbatim; a text match would fire a reconnect on the client frontend's
+own words.
 
 Watched surfaces (the only two that carry `error`):
 
 | event | matcher |
 |-------|---------|
-| `session.step.failed` | `error.type` + `error.status` |
-| `session.execution.failed` | `error.type` + `error.status` |
+| `session.step.failed` | `error.type` (+ `error.status` / `error.message` prefix when configured) |
+| `session.execution.failed` | `error.type` (+ `error.status` / `error.message` prefix when configured) |
 
-Configured signal:
+Configured signals:
 
 ```json
 { "id": "free_messages_exhausted", "errorTypes": ["provider.free-limit"], "status": 429 }
+{ "id": "model_unavailable", "errorTypes": ["provider.no-route"], "messagePrefix": "Model unavailable: ", "cooldownMs": 30000 }
 ```
 
-Both fields are required: `error.type` alone can arrive on another status, and a
-bare `status: 429` can come from another cause — only the typed pair proves the
-backend condition this signal's reconnect action belongs to. The cooldown is
-**90 seconds per signal/session**; the Python action registry keeps the
-authoritative global cooldown, so a plugin reload or a second connection cannot
-re-trigger the action. Ninety, not ten minutes: after a reconnect that left a
-pre-reconnect TCP flow alive, the only useful retry window is the ~30 s that
-flow needs to idle out.
+Matcher rule: an entry that declares `status` requires that exact HTTP status
+(`error.type` alone can arrive on another status, and a bare `status: 429` can
+come from another cause — only the typed pair proves the free-limit condition).
+An entry that declares `messagePrefix` requires `error.message` to be a string
+starting with it — this is what separates `Model unavailable: <provider>/<model>`
+from the other `provider.no-route` errors ("No model is available for session …",
+variant/package/config init errors). An entry with no `status` matches on type
+alone, so a missing status is not a rejection for it; an entry that declares a
+status is still rejected when the error carries none. The `matched` field names
+a status-bearing signal `${errorType}/${errorStatus}` (`provider.free-limit/429`)
+and a no-status signal `${errorType}/${signal.id}`
+(`provider.no-route/model_unavailable`).
+
+The cooldown is **per signal/session**: 90 seconds by default, 30 seconds for
+`model_unavailable` (its `cooldownMs`), so the recurrence right after the brain's
+30 s wait + resume prompt is not swallowed by the default. The Python action
+registry keeps the authoritative global cooldown, so a plugin reload or a second
+connection cannot re-trigger the action. Ninety, not ten minutes: after a
+reconnect that left a pre-reconnect TCP flow alive, the only useful retry window
+is the ~30 s that flow needs to idle out.
 
 Wire body (`e:signal`, sent with `wait:false` — the event loop never waits for
 the brain):
@@ -314,8 +328,17 @@ the brain):
 ```json
 { "signal": "free_messages_exhausted", "sessionID": "…", "messageID": "…",
   "tabs": [{ "key": "…", "sessionID": "…", "active": true }],
-  "matched": "…", "excerpt": "…≤500 chars…", "at": 1730000000000, "directory": "…",
-  "pid": 48213 }
+  "matched": "provider.free-limit/429", "excerpt": "…≤500 chars…", "at": 1730000000000,
+  "directory": "…", "pid": 48213 }
+```
+
+A model-unavailable signal carries the same shape with its own id and matched
+string:
+
+```json
+{ "signal": "model_unavailable", "sessionID": "…", "messageID": "…",
+  "tabs": [], "matched": "provider.no-route/model_unavailable",
+  "excerpt": "…≤500 chars…", "at": 1730000000000, "directory": "…", "pid": 48213 }
 ```
 
 `pid` is the opencode process (`process.pid`). The brain measures that process's
@@ -381,7 +404,8 @@ empty setup snapshot and a populated 15 s snapshot with a live `sessionID`.
 Runs in the TUI process. The Python brain pushes these channels to the `tui`
 part and the transport resolves each reply by id; besides the credential and
 per-session channels (`credential.remove`, `credential.install`,
-`session.fork`, `session.prompt`), this file owns the two tab channels.
+`credential.list`, `credential.rotate`, `session.fork`, `session.prompt`), this
+file owns the two tab channels.
 
 `credential.install` (body `{label, integrationID, value?}`, reply
 `{credential: {id, label}, reused?, replaced?, stale?}`) creates or reuses the
@@ -408,18 +432,37 @@ never written to a log line, and scrubbed from adapter errors; the transport
 logs only a parse error's name and line length, never the payload or the
 engine's message, because both quote part of the failing input.
 
-The TUI part rotates on every connect: `startBridge({part: "tui", onReconnect})`
-fires the hook after each successful (re)connect to the brain, and the hook
-calls `rotateToNextCredential`. It lists the store, keeps only managed labels of
-the `opencode` integration, orders them base first then numbered variants
-(ascending, `TOKEN` before `KEY`), and activates the slot AFTER the active one,
-wrapping from the last back to the first; with fewer than two slots stored it
-does nothing. The order comes from the store, not from `process.env`, because
-the brain installs the values and the TUI process may hold none of them. The
-rotation reads no credential value — ids and labels only, and a label is the
-only thing logged — and it never throws: a listing or activation failure is
-logged and dropped, so a store it cannot read never costs the bridge its
-connection.
+There is NO automatic rotation on connect: `startBridge({part: "tui"})` passes
+no reconnect hook, because switching the active credential on every (re)connect
+reloads the provider/model registry and kills in-flight turns
+(`ModelUnavailableError`). Rotation is on demand only, through the two explicit
+credential channels below.
+
+`credential.list` (body `{}`, reply `{credentials: [{id, label, integrationID,
+active}]}`) lists the store. Each entry is rebuilt from `id`/`label`/
+`integrationID` and the `active` flag only — a stored value or key is never
+copied into the reply — and the listing is bounded by the store budget. A
+rejected listing answers a fixed `call_failed` message carrying no adapter text
+at all (the TUI environment may hold none of the managed keys, so there is no
+scrub set to trust).
+
+`credential.rotate` (body `{}`, reply `{label}`, or a failure code) invokes
+`rotateToNextCredential` on demand. It lists the store, keeps only managed
+labels of the `opencode` integration, orders them base first then numbered
+variants (ascending, `TOKEN` before `KEY`), and activates the slot AFTER the
+active one, wrapping from the last back to the first. Two failure codes tell
+whether anything was activated: `no_rotation` when no slot was activated
+(fewer than two stored slots, an unreadable listing, or the first activation
+refused), and `rotation_exhausted` when the loop activated slots and every one
+probed `needs_auth` — an all-signed-out store never claims "nothing touched".
+The order comes from the store, not from `process.env`, because the brain
+installs the values and the TUI process may hold none of them. The rotation
+reads no credential value — ids and labels only, and a label is the only thing
+logged — and it never throws: a listing or activation failure is logged and
+answered as one of those codes, so a store it cannot read never breaks the
+handler. Rotation shares the store queue with `credential.install` but not with
+`credential.remove` (which is not enqueued), so it can interleave with a
+removal.
 
 `tabs.fork` (body `{}`, reply `{moves, failed, skipped, lineage, degraded,
 unclosed}`):

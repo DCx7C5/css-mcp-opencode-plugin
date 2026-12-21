@@ -758,8 +758,8 @@ async function answerPermission(id, body, prefix = "") {
  * Owning plugin letter for reverse-RPC reply channels. The reply line written
  * by `pool.reply()` is JS→Python traffic, so it carries the plugin prefix of
  * the channel's owner: context reads/intel/summarize, credential
- * remove/install and session fork → plugin-context (`c`), task launch →
- * plugin-task (`t`), permission answer → plugin-permission (`p`).
+ * remove/install/list/rotate and session fork → plugin-context (`c`), task
+ * launch → plugin-task (`t`), permission answer → plugin-permission (`p`).
  *
  * `tabs.switch` is deliberately absent: it is fire-and-forget, so no reply
  * line is ever written for it.
@@ -770,6 +770,8 @@ const REPLY_PREFIX = {
     "session.summarize": PLUGIN_PREFIX.context,
     "credential.remove": PLUGIN_PREFIX.context,
     "credential.install": PLUGIN_PREFIX.context,
+    "credential.list": PLUGIN_PREFIX.context,
+    "credential.rotate": PLUGIN_PREFIX.context,
     "session.fork": PLUGIN_PREFIX.context,
     "task.launch": PLUGIN_PREFIX.task,
     "permission.answer": PLUGIN_PREFIX.permission,
@@ -1671,18 +1673,19 @@ export function startBridge(input) {
     // already knows the brain's capabilities. Re-applied on every reconnect.
     //
     // `onReconnect` rides the same hook, so a caller can react to a reconnect
-    // without owning the pool: the TUI part rotates the active credential here,
-    // because a reconnect means the key the last attempt used is the one that
-    // failed. It runs after the handshake is STARTED — `startBootstrap()` is
-    // fire-and-forget, so its reply is not awaited, and rotation is never
-    // delayed by a slow brain — and its failure is swallowed: a rotation that
-    // cannot run must never cost the bridge its connection.
+    // without owning the pool. It is a generic seam only: the TUI part passes
+    // NO reconnect hook and never rotates the credential on connect — an
+    // automatic `credential.activate` per (re)connect switches the
+    // provider/model registry underneath in-flight turns. Rotation is on demand
+    // only, through the `credential.rotate` channel. The hook runs after the
+    // handshake is STARTED — `startBootstrap()` is fire-and-forget, so its
+    // reply is not awaited — and its failure is swallowed: a hook that cannot
+    // run must never cost the bridge its connection.
     //
     // `pool.onConnect` is a single slot, and `startBridge` runs once per plugin
     // part, so the hook is COMPOSED with whatever a previous call installed
     // rather than overwritten: an overwrite would silently drop an earlier
-    // caller's hook (a second `startBridge` in the TUI process would disable
-    // rotation). A previous hook's failure is contained the same way.
+    // caller's hook. A previous hook's failure is contained the same way.
     const previousOnConnect = pool.onConnect
     pool.onConnect = () => {
         try {

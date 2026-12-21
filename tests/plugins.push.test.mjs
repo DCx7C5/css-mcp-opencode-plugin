@@ -299,7 +299,13 @@ test("onPush rejects a missing channel and a non-function handler", () => {
 })
 
 test("credential.remove/install and session.fork replies are c-prefixed {id, ok, ...payload}", async () => {
-    const channels = ["credential.remove", "credential.install", "session.fork"]
+    const channels = [
+        "credential.remove",
+        "credential.install",
+        "credential.list",
+        "credential.rotate",
+        "session.fork",
+    ]
     for (const channel of channels) {
         h.mod.onPush(channel, (body, reply) => {
             reply(body.id, true, { channel })
@@ -376,10 +382,10 @@ test("a rejected handler is logged and never escapes into the pool", async () =>
 })
 
 test("startBridge composes pool.onConnect instead of overwriting a previous hook", async () => {
-    // Only the TUI part passes `onReconnect`; a second startBridge in the same
-    // process must not silently disable the first one's hook (that would drop
-    // rotation). Two successive calls install two hooks; one reconnect must run
-    // both, in the order they were installed.
+    // `onReconnect` is a generic seam; the TUI part passes none (no credential
+    // rotation on connect). A second startBridge in the same process must not
+    // silently disable the first one's hook. Two successive calls install two
+    // hooks; one reconnect must run both, in the order they were installed.
     const seen = []
     h.mod.startBridge({ client: {}, part: "server", onReconnect: () => seen.push("first") })
     h.mod.startBridge({ client: {}, part: "server", onReconnect: () => seen.push("second") })

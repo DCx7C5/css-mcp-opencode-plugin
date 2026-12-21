@@ -13,7 +13,7 @@
  * the logic separate lets `node --test` exercise it without that package.
  */
 import { PLUGIN_PREFIX, rpc, startBridge, timeouts } from "./transport.js"
-import { registerTuiControl, noteFocusedTab, rotateToNextCredential } from "./tui-control.js"
+import { registerTuiControl, noteFocusedTab } from "./tui-control.js"
 
 /** Republish cadence: tabs change on open/close/focus, not on every token. */
 export const TABS_INTERVAL_MS = 15000
@@ -150,9 +150,15 @@ function readTabs(context) {
  * bootstrap owns the pool before the first publish opens the socket, and with
  * NO client so this side's `activeClient` stays null: the server-part built-ins
  * answer `no_client` rather than acting on a client the TUI process must not
- * drive. `registerTuiControl` then subscribes the six push channels to the
+ * drive. `registerTuiControl` then subscribes the control push channels to the
  * context's own client, strip and state bus, and only then does the tab
  * publisher's setup run; its cleanup is the definition's cleanup.
+ *
+ * No `onReconnect` hook is passed: a connect never rotates the credential.
+ * An automatic `credential.activate` per (re)connect switches the provider and
+ * model registry underneath in-flight turns (measured turn deaths with
+ * `ModelUnavailableError`), so rotation is on demand only, through the
+ * `credential.rotate` control channel.
  *
  * Every boot step is guarded: a failed handshake or a consumer registration
  * that cannot take (the registry already owns the channel, or a plugin reload
@@ -163,9 +169,8 @@ function readTabs(context) {
  * @param {{
  *   send?: typeof rpc,
  *   intervalMs?: number,
- *   boot?: (input: { part: "tui", onReconnect?: () => void }) => void,
+ *   boot?: (input: { part: "tui" }) => void,
  *   register?: typeof registerTuiControl,
- *   rotate?: typeof rotateToNextCredential,
  * }} [options]
  * @returns {{ id: string, setup: (context: object) => () => void }}
  */
@@ -174,7 +179,6 @@ export function createTuiDefinition({
     intervalMs = TABS_INTERVAL_MS,
     boot = startBridge,
     register = registerTuiControl,
-    rotate = rotateToNextCredential,
 } = {}) {
     const tabsDefinition = createTabsDefinition({ send, intervalMs })
     return {
@@ -182,27 +186,7 @@ export function createTuiDefinition({
         setup(context) {
             const log = context?.log
             try {
-                // Every (re)connect to the brain advances the active credential
-                // to the next managed slot: a reconnect means the key the
-                // previous attempt used is the one that just failed. The hook
-                // fires as the connect event runs — the handshake is started,
-                // not awaited — so rotation never delays the bridge on a slow
-                // brain. The rotation is contained on both sides (the hook
-                // swallows a throw and a rejection, the rotation returns null
-                // instead of rejecting), so a store it cannot read never costs
-                // the TUI its bridge or its tab strip.
-                boot({
-                    part: "tui",
-                    onReconnect: () => {
-                        try {
-                            void Promise.resolve(rotate(context?.client, log)).catch(() => {})
-                        } catch {
-                            // A rotation that cannot run must never cost the bridge
-                            // its connection, so both failure shapes are swallowed:
-                            // a synchronous throw and a rejected promise.
-                        }
-                    },
-                })
+                boot({ part: "tui" })
             } catch (error) {
                 noteBootFailure(log, "startBridge", error)
             }

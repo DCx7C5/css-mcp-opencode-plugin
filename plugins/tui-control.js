@@ -13,12 +13,12 @@
  * the older copies. `credential.remove` discovers its target from
  * the adapter listing and never accepts an id or a label from the request.
  *
- * `rotateToNextCredential` is the reconnect side of the same store: the TUI
- * part calls it from the bridge's reconnect hook, so every reconnect to the
- * brain advances the active credential to the next managed slot instead of
- * retrying the key that just failed. After activating a slot it probes the
- * opencode integration status and rolls forward past a slot the console plugin
- * flagged `needs_auth`, so a dead slot is never reported as the usable one.
+ * `rotateToNextCredential` is the manual side of the same store: the
+ * `credential.rotate` push-channel handler invokes it on demand, so a connect
+ * (the bridge's reconnect hook) never switches credentials by itself. After
+ * activating a slot it probes the opencode integration status and rolls forward
+ * past a slot the console plugin flagged `needs_auth`, so a dead slot is never
+ * reported as the usable one.
  *
  * The module deliberately imports no runtime-only package — `onPush` comes
  * from the shared transport — so `node --test` can drive every branch with a
@@ -289,7 +289,9 @@ async function removeCredential(client, debug) {
     const availableLabels = availableCredentialLabels()
     let entries
     try {
-        entries = listedEntries(await call(() => client.credential.list()))
+        entries = listedEntries(
+            await beforeDeadline(call(() => client.credential.list()), Date.now() + INSTALL_BUDGET_MS),
+        )
     } catch (error) {
         // The listing is the only source of stored values, so a failed listing
         // has no scrub set: the environment's managed values are the ones this
@@ -690,14 +692,15 @@ async function probeRotatedCredential(client, credentialID, deadline, settleMs) 
 }
 
 /**
- * Activate the managed credential AFTER the one currently active.
+ * Activate the managed credential AFTER the one currently active, on demand.
  *
- * Runs on every TUI↔brain reconnect: a reconnect means the previous attempt's
- * key is the one that just failed, so the next attempt must present a
- * different account. The order is `managedOrder` (base first, then numbered
- * variants, TOKEN before KEY), it wraps from the last slot back to the first,
- * and it is derived from the STORE listing — not from `process.env` — because
- * the brain installs the values and the TUI process may hold none of them.
+ * The `credential.rotate` push-channel handler calls this; a connect never does
+ * (an automatic activation per (re)connect switches the provider/model
+ * registry underneath in-flight turns). The order is `managedOrder` (base
+ * first, then numbered variants, TOKEN before KEY), it wraps from the last
+ * slot back to the first, and it is derived from the STORE listing — not from
+ * `process.env` — because the brain installs the values and the TUI process
+ * may hold none of them.
  *
  * Only managed labels of the `opencode` integration are candidates, so a
  * Tavily key or an unrelated account is never switched. Nothing here reads a
@@ -738,6 +741,27 @@ async function probeRotatedCredential(client, credentialID, deadline, settleMs) 
  * @returns {Promise<string | null>} the label activated and usable, or `null`
  */
 export async function rotateToNextCredential(client, log, probeSettleMs = ROTATION_PROBE_SETTLE_MS) {
+    const result = await rotateToNextCredentialResult(client, log, probeSettleMs)
+    return result.label
+}
+
+/**
+ * One rotation attempt on the store queue, reporting whether any slot was
+ * activated so a caller can tell "nothing touched" from "tried and exhausted".
+ *
+ * `rotateToNextCredential` returns only `label`; the `credential.rotate`
+ * handler uses this result so a `null` after the probe loop activated slots is
+ * not reported as `no_rotation`. `activated` turns true once at least one
+ * `credential.activate` call resolved (the adapter accepted it), so a `null`
+ * with `activated` true means slots were activated and every one probed
+ * unusable, or a later leg failed after an activation.
+ *
+ * @param {object} client
+ * @param {{ debug?: (message: string) => void } | null | undefined} log
+ * @param {number} [probeSettleMs]
+ * @returns {Promise<{ label: string | null, activated: boolean }>}
+ */
+async function rotateToNextCredentialResult(client, log, probeSettleMs = ROTATION_PROBE_SETTLE_MS) {
     const debug = (message) => {
         try {
             log?.debug?.(`[tui-control] ${message}`)
@@ -746,6 +770,7 @@ export async function rotateToNextCredential(client, log, probeSettleMs = ROTATI
         }
     }
     return enqueueStoreOperation(async () => {
+        let activated = false
         try {
             // One deadline for the whole attempt, started after the queue
             // hand-over like an install: the listing, every activation and
@@ -765,7 +790,7 @@ export async function rotateToNextCredential(client, log, probeSettleMs = ROTATI
             )
             if (managed.length === 0) {
                 debug("rotation: no managed credential in the store")
-                return null
+                return { label: null, activated }
             }
 
             // Two rows are one credential when their published keys are equal.
@@ -794,7 +819,7 @@ export async function rotateToNextCredential(client, log, probeSettleMs = ROTATI
             const order = [...new Set(groups.map((group) => group.label))]
             if (order.length < 2) {
                 debug(`rotation: only ${order[0]} is stored, nothing to switch to`)
-                return null
+                return { label: null, activated }
             }
             const active = managed.filter((entry) => entry.active === true)
             // An active row may be stored under a non-representative label
@@ -826,7 +851,7 @@ export async function rotateToNextCredential(client, log, probeSettleMs = ROTATI
                             `rotation: ${nextLabel} holds ${targetGroups.length} distinct credentials `
                                 + "and none is active; skipping an ambiguous slot",
                         )
-                        return null
+                        return { label: null, activated }
                     }
                     target = activeRows[0]
                 }
@@ -838,23 +863,99 @@ export async function rotateToNextCredential(client, log, probeSettleMs = ROTATI
                     call(() => client.credential.activate({ credentialID: target.id })),
                     deadline,
                 )
+                activated = true
                 const verdict = await probeRotatedCredential(client, target.id, deadline, probeSettleMs)
                 if (verdict.usable) {
                     if (verdict.unverified) {
                         debug(`rotation: probe unverified (${verdict.unverified}) for ${nextLabel}`)
                     }
                     debug(`rotation: activated ${nextLabel}`)
-                    return nextLabel
+                    return { label: nextLabel, activated }
                 }
                 debug(`rotation: ${nextLabel} is unusable (needs_auth); trying the next slot`)
             }
             debug("rotation: every stored slot is unusable")
-            return null
+            return { label: null, activated }
         } catch (error) {
             debug(`rotation: failed (${error?.name ?? "Error"})`)
-            return null
+            return { label: null, activated }
         }
     })
+}
+
+/** Fixed `credential.list` failure message — never an adapter's own text. */
+const CREDENTIAL_LIST_FAILED = "credential listing failed"
+
+/**
+ * List the credential store for the brain without ever echoing a stored value.
+ *
+ * The `credential.list` push-channel handler. Each entry is rebuilt from
+ * `id`/`label`/`integrationID` and the `active` flag only, so an adapter that
+ * returns its full row — value or key included — never has that value copied
+ * into the reply. The listing is bounded by `INSTALL_BUDGET_MS` like every
+ * other credential-store leg, so a wedged `list()` cannot hold the reply
+ * forever. A failed listing answers a FIXED `call_failed` message carrying no
+ * adapter text at all: the TUI process may hold none of the managed keys, so
+ * there is no scrub set that could be trusted to catch an echoed value. It
+ * never throws.
+ *
+ * @param {object} client
+ * @param {(message: string) => void} debug
+ */
+async function listCredentials(client, debug) {
+    let entries
+    try {
+        const deadline = Date.now() + INSTALL_BUDGET_MS
+        entries = listedEntries(await beforeDeadline(call(() => client.credential.list()), deadline))
+    } catch {
+        debug("credential.list: listing failed")
+        return failure("call_failed", { message: CREDENTIAL_LIST_FAILED })
+    }
+    const credentials = entries
+        .filter(isObject)
+        .map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            integrationID: entry.integrationID,
+            active: entry.active === true,
+        }))
+    debug(`credential.list: ${credentials.length} entries`)
+    return success({ credentials })
+}
+
+/**
+ * Rotate to the next managed credential on demand.
+ *
+ * The `credential.rotate` push-channel handler; the request body is ignored,
+ * because only the adapter listing decides the target, exactly like
+ * `credential.remove`. The rotation itself is `rotateToNextCredentialResult` —
+ * the managed order, key dedupe and `needs_auth` probe — and it never throws.
+ * The two failure codes tell the caller whether any slot was activated:
+ * `no_rotation` when no slot was activated (fewer than two stored slots, an
+ * unreadable listing, or the first activation refused), and
+ * `rotation_exhausted` when the loop activated slots and every one probed
+ * unusable — so an all-signed-out store never replies "nothing was touched".
+ * Only the activated label is returned, never a value.
+ *
+ * Queue note: the rotation joins the shared store queue (`credential.install`
+ * and `rotateToNextCredential`), but `credential.remove` is NOT enqueued, so an
+ * explicit rotation during the incident ladder can interleave with a removal.
+ *
+ * @param {object} client
+ * @param {{ debug?: (message: string) => void } | null | undefined} log
+ * @param {(message: string) => void} debug
+ */
+async function rotateCredential(client, log, debug) {
+    const { label, activated } = await rotateToNextCredentialResult(client, log)
+    if (label === null) {
+        if (activated) {
+            debug("credential.rotate: activated slots were all unusable (rotation_exhausted)")
+            return failure("rotation_exhausted")
+        }
+        debug("credential.rotate: nothing activated (no_rotation)")
+        return failure("no_rotation")
+    }
+    return success({ label })
 }
 
 /** @param {object} client @param {object} body */
@@ -2008,6 +2109,8 @@ export function createTuiControlHandlers({ client, tabs, data, log, replyBudgetM
     return {
         "credential.remove": handlerFor(() => removeCredential(client, debug)),
         "credential.install": handlerFor((body) => installCredential(client, body, debug, installBudgetMs)),
+        "credential.list": handlerFor(() => listCredentials(client, debug)),
+        "credential.rotate": handlerFor(() => rotateCredential(client, log, debug)),
         "session.fork": handlerFor((body) => forkSession(client, body)),
         "session.prompt": handlerFor((body) => promptSession(client, body)),
         "tabs.close": handlerFor((body) => closeSessionTab(tabs, body, debug)),
