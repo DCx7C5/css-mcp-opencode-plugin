@@ -5,7 +5,8 @@
  * decision/action logic stays in the Python brain.
  *
  * Detection is structured only: a signal is sent when the provider layer
- * raises its typed error (`error.type` + `error.status`), never when a sentence in assistant
+ * raises its typed error (`error.type`, plus the entry's `status` and/or
+ * `messagePrefix` when it declares one), never when a sentence in assistant
  * text, a user prompt, an injected context or a client-rendered toast happens
  * to contain the same words. Those surfaces run through the same event bus
  * and may quote the error verbatim; matching them would attribute the client
@@ -19,8 +20,9 @@
  * for the brain. The reply (or an unknown-op error from an older brain) is
  * matched by the durable pending map and ignored on timeout.
  *
- * Cooldown: one minute per signal/session. The Python action registry keeps
- * the authoritative global cooldown; this one only avoids socket spam.
+ * Cooldown: per signal/session — 90 s default, 30 s for `model_unavailable`.
+ * The Python action registry keeps the authoritative global cooldown; this one
+ * only avoids socket spam.
  */
 
 import {
@@ -36,10 +38,14 @@ import {
 /**
  * Signals the plugin forwards. Each entry becomes one Python signal name.
  *
- * `errorTypes` plus `status` are the whole matcher: the provider layer's
- * typed error — both the type and the HTTP status — is the only evidence that
- * the backend, not a prompt, an assistant reply or an injected context,
- * produced the condition.
+ * `errorTypes` plus the optional `status` / `messagePrefix` are the whole
+ * matcher: the provider layer's typed error is the only evidence that the
+ * backend, not a prompt, an assistant reply or an injected context, produced the
+ * condition. An entry that declares `status` requires that HTTP status (a bare
+ * 429 from another cause must not borrow a status-gated signal); an entry that
+ * declares `messagePrefix` requires the message to start with it (this is what
+ * separates `Model unavailable: …` from the other `provider.no-route` errors);
+ * an entry with neither matches on the type alone.
  */
 const SIGNALS = [
     {
@@ -51,16 +57,32 @@ const SIGNALS = [
         errorTypes: ["provider.free-limit"],
         status: 429,
     },
+    {
+        id: "model_unavailable",
+        // The type the provider layer assigns on a model-resolution failure
+        // (`SessionRunnerModel.ModelUnavailableError`). Several `provider.no-route`
+        // errors share the type ("No model is available for session …", variant /
+        // package / config init errors), so the message prefix is what pins the
+        // one condition: `Model unavailable: <provider>/<model>`. There is no
+        // `status` on this error, so the entry declares none. The brain waits 30 s
+        // and re-prompts the signaller, so the cooldown is short (30 s) — the
+        // recurrence right after that wait must not be swallowed by the 90 s default.
+        errorTypes: ["provider.no-route"],
+        messagePrefix: "Model unavailable: ",
+        cooldownMs: 30 * 1000,
+    },
 ]
 
 /**
- * Per signal/session suppression window.
+ * Default per signal/session suppression window; an entry may override it with
+ * its own `cooldownMs`.
  *
  * Ninety seconds, not ten minutes: after a WAN reconnect that did not take
  * effect (the client kept a pre-reconnect TCP flow), the only useful retry
  * window is the ~30 s the old flow needs to idle out. A ten-minute window
  * suppressed that retry entirely; ninety seconds still stops a reconnect
- * storm across sessions.
+ * storm across sessions. `model_unavailable` overrides this with 30 s, so the
+ * recurrence right after the brain's 30 s wait + resume prompt is not swallowed.
  */
 const COOLDOWN_MS = 90 * 1000
 
@@ -118,19 +140,27 @@ export const server = async ({ client, directory: dir, worktree: wt, project, ta
     /**
      * First signal whose structured error matches *props*, or null.
      *
-     * Both `props.error.type` and `props.error.status` are required: the type
-     * alone can arrive on another status, and a bare `status: 429` can come
-     * from another cause — only the typed pair proves the backend condition
-     * this signal's action belongs to.
+     * `props.error.type` must be in the entry's `errorTypes`. When the entry
+     * declares `status`, the error must carry that exact numeric status — a
+     * bare `status: 429` from another cause, or a missing status, must not
+     * borrow a status-gated signal. When the entry declares `messagePrefix`,
+     * the error message must be a string starting with it — this is what
+     * separates `Model unavailable: …` from the other `provider.no-route`
+     * errors. An entry with no `status` matches on type alone (a null status is
+     * not a rejection for it).
      */
     const match = (props) => {
         const error = props?.error
         const errorType = typeof error?.type === "string" ? error.type : ""
+        if (!errorType) return null
         const errorStatus = typeof error?.status === "number" ? error.status : null
-        if (!errorType || errorStatus === null) return null
+        const errorMessage = typeof error?.message === "string" ? error.message : ""
 
         for (const signal of SIGNALS) {
-            if (signal.status === errorStatus && signal.errorTypes?.includes(errorType)) return signal
+            if (!signal.errorTypes?.includes(errorType)) continue
+            if (signal.status !== undefined && errorStatus !== signal.status) continue
+            if (signal.messagePrefix !== undefined && !errorMessage.startsWith(signal.messagePrefix)) continue
+            return signal
         }
         return null
     }
@@ -164,19 +194,24 @@ export const server = async ({ client, directory: dir, worktree: wt, project, ta
 
             const props = propertiesOf(event)
             const text = eventText(type, props)
-            const errorType = typeof props?.error?.type === "string" ? props.error.type : ""
-            const errorStatus = typeof props?.error?.status === "number" ? props.error.status : ""
-            const matched = `${errorType}/${errorStatus}`
 
             const signal = match(props)
             if (!signal) return
+
+            const errorType = typeof props?.error?.type === "string" ? props.error.type : ""
+            const errorStatus = typeof props?.error?.status === "number" ? props.error.status : ""
+            // A status-bearing signal keeps `${errorType}/${errorStatus}`
+            // (`provider.free-limit/429` unchanged); a no-status signal renders
+            // `${errorType}/${signal.id}` (`provider.no-route/model_unavailable`).
+            const matched = signal.status !== undefined ? `${errorType}/${errorStatus}` : `${errorType}/${signal.id}`
 
             const sessionID = props.sessionID ?? props.part?.sessionID ?? ""
             const messageID = props.messageID ?? props.assistantMessageID ?? props.part?.messageID ?? null
             const key = `${signal.id}:${sessionID || "unknown"}`
             const now = Date.now()
             const last = lastSent.get(key) ?? 0
-            if (now - last < COOLDOWN_MS) {
+            const cooldownMs = signal.cooldownMs ?? COOLDOWN_MS
+            if (now - last < cooldownMs) {
                 log(`signal: ${signal.id} suppressed (cooldown, ${matched}, session=${sessionID || "unknown"})`)
                 return
             }

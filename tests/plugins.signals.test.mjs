@@ -298,3 +298,123 @@ test("an empty or broken tab strip yields an empty list, never a throw", async (
     assert.deepEqual(signalBodies[0].tabs, [])
     assert.deepEqual(signalBodies[1].tabs, [])
 })
+
+// ── model_unavailable: provider.no-route + the "Model unavailable: " prefix ──
+
+const MODEL_UNAVAILABLE_ERROR = {
+    type: "provider.no-route",
+    message: "Model unavailable: opencode/deepseek-v4.1-flash-free",
+}
+
+test("fires model_unavailable on the typed no-route step failure", async () => {
+    signalBodies.length = 0
+    await signalsHook({
+        event: {
+            type: "session.step.failed",
+            data: { sessionID: "mu-step", assistantMessageID: "mu-m1", error: MODEL_UNAVAILABLE_ERROR },
+        },
+    })
+    await flushWait()
+    assert.equal(signalBodies.length, 1)
+    assert.equal(signalBodies[0].signal, "model_unavailable")
+    assert.equal(signalBodies[0].sessionID, "mu-step")
+    assert.equal(signalBodies[0].messageID, "mu-m1")
+    assert.equal(signalBodies[0].matched, "provider.no-route/model_unavailable")
+    assert.ok(signalBodies[0].excerpt.includes("Model unavailable"), "the excerpt carries the error text")
+})
+
+test("fires model_unavailable on the typed no-route execution failure", async () => {
+    signalBodies.length = 0
+    await signalsHook({
+        event: { type: "session.execution.failed", data: { sessionID: "mu-exec", error: MODEL_UNAVAILABLE_ERROR } },
+    })
+    await flushWait()
+    assert.equal(signalBodies.length, 1)
+    assert.equal(signalBodies[0].signal, "model_unavailable")
+    assert.equal(signalBodies[0].matched, "provider.no-route/model_unavailable")
+    assert.ok(signalBodies[0].excerpt.includes("Model unavailable"))
+})
+
+for (const [label, message] of [
+    ["no model for the session", "No model is available for session s1"],
+    ["a variant is unavailable", "Variant unavailable for opencode/x: high"],
+    ["a package cannot initialize", "Cannot initialize opencode/x: detail"],
+]) {
+    test(`does not fire model_unavailable for ${label}`, async () => {
+        signalBodies.length = 0
+        await signalsHook({
+            event: {
+                type: "session.step.failed",
+                data: { sessionID: `mu-other-${label}`, error: { type: "provider.no-route", message } },
+            },
+        })
+        await flushWait()
+        assert.equal(signalBodies.length, 0, "only the pinned Model unavailable prefix is the signal")
+    })
+}
+
+test("does not fire model_unavailable for a no-route error carrying a 429", async () => {
+    signalBodies.length = 0
+    await signalsHook({
+        event: {
+            type: "session.step.failed",
+            data: {
+                sessionID: "mu-other-429",
+                error: { type: "provider.no-route", message: "No model is available for session s1", status: 429 },
+            },
+        },
+    })
+    await flushWait()
+    assert.equal(signalBodies.length, 0, "the free-limit entry needs provider.free-limit, not a bare 429")
+})
+
+test("the free-limit signal is unchanged beside the model entry", async () => {
+    signalBodies.length = 0
+    await signalsHook({
+        event: { type: "session.step.failed", data: { sessionID: "mu-free-429", error: FREE_LIMIT_ERROR } },
+    })
+    await flushWait()
+    assert.equal(signalBodies.length, 1)
+    assert.equal(signalBodies[0].signal, "free_messages_exhausted")
+    assert.equal(signalBodies[0].matched, "provider.free-limit/429")
+})
+
+test("a status-less free-limit error is still ignored beside the model entry", async () => {
+    signalBodies.length = 0
+    await signalsHook({
+        event: {
+            type: "session.step.failed",
+            data: { sessionID: "mu-free-nostatus", error: { type: "provider.free-limit", message: PHRASE } },
+        },
+    })
+    await flushWait()
+    assert.equal(signalBodies.length, 0, "the free-limit entry is still status-gated")
+})
+
+test("suppresses a model_unavailable repeat for 30 s per signal/session", async () => {
+    signalBodies.length = 0
+    const realNow = Date.now
+    let now = 1_800_000_000_000
+    Date.now = () => now
+    try {
+        const event = {
+            type: "session.execution.failed",
+            data: { sessionID: "mu-cooldown", error: MODEL_UNAVAILABLE_ERROR },
+        }
+        await signalsHook({ event })
+        await flushWait()
+        assert.equal(signalBodies.length, 1, "the first Model-unavailable error fires")
+
+        now += 29_000
+        await signalsHook({ event })
+        await flushWait()
+        assert.equal(signalBodies.length, 1, "the 30 s cooldown suppresses the repeat")
+
+        now += 2_000 // 31 s after the first match
+        await signalsHook({ event })
+        await flushWait()
+        assert.equal(signalBodies.length, 2, "past the 30 s window the recurrence fires")
+    } finally {
+        Date.now = realNow
+    }
+})
