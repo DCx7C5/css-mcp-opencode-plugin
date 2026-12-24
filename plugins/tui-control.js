@@ -264,10 +264,13 @@ const isActiveOpencode = (entry) =>
  *
  * The request body is deliberately ignored: the Python caller pushes `{}` and
  * names no id and no label, because only the adapter listing knows which
- * credential is active and only this process knows which labels it can
- * re-provision from the local environment. Listing therefore decides the
- * target, so a retry after a lost reply can never delete something the brain
- * never saw.
+ * credential is active. Listing therefore decides the target, so a retry
+ * after a lost reply can never delete something the brain never saw.
+ *
+ * Removal needs no key value — it deletes by the listed credentialID — so the
+ * active label is never looked up in `process.env`: a credential installed
+ * from a server-supplied value has no matching TUI env var, and an env guard
+ * here would refuse it later forever.
  *
  * The guards are ordered before any mutation: a foreign active identity, an
  * ambiguous opencode set or a label this side cannot manage leave every
@@ -321,12 +324,6 @@ async function removeCredential(client, debug) {
         debug("credential.remove: the active label is outside the managed set")
         return failure("foreign_label", {}, { availableLabels })
     }
-    const key = typeof process.env[label] === "string" ? process.env[label] : ""
-    if (!key) {
-        debug("credential.remove: the active label has no value in the TUI environment")
-        return failure("no_env", {}, { availableLabels })
-    }
-
     try {
         await call(() => client.credential.remove({ credentialID: target.id }))
     } catch (error) {

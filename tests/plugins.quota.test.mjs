@@ -325,19 +325,23 @@ test("credential.remove: a managed TOKEN label is removable too", async (t) => {
     assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
 })
 
-test("credential.remove: a managed active label with no environment value is no_env and untouched", async (t) => {
-    setEnv(t, KEY, "env-secret-value")
-    setEnv(t, KEY_1, undefined)
-    const { handlers, calls, lines } = build({ entries: [entry({ label: KEY_1 })] })
+test("credential.remove: a managed active label with no environment value is still removed", async (t) => {
+    managedEnv(t, {})
+    const { handlers, calls, lines, store } = build({ entries: [entry({ label: KEY_1 })] })
 
     const reply = await run(handlers, "credential.remove", { id: "r5" })
     assert.deepEqual(reply, {
         id: "r5",
-        ok: false,
-        payload: { error: { code: "no_env" }, availableLabels: availableCredentialLabels() },
+        ok: true,
+        payload: {
+            credential: { id: "cred_1", label: KEY_1, integrationID: "opencode" },
+            availableLabels: [],
+        },
     })
-    assert.deepEqual(names(calls), ["list"], "no mutation may run")
-    assertClean(reply, lines, ["stored-secret-value", "env-secret-value"])
+    assert.deepEqual(names(calls), ["list", "remove"])
+    assert.deepEqual(calls[1].input, { credentialID: "cred_1" })
+    assert.deepEqual(store, [], "the active credential is gone from the store")
+    assertClean(reply, lines, ["stored-secret-value"])
 })
 
 test("credential.remove: one active opencode credential is discovered, removed and replied without its value", async (t) => {
